@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from urllib.parse import urlparse
@@ -133,12 +132,11 @@ class RTBF(Plugin):
             "format": "json",
         }
 
-        response = self.session.http.get(
+        data = self.session.http.get(
             self._LOGIN_URL,
             params=params,
+            schema=self._LOGIN_SCHEMA,
         )
-
-        data = self._LOGIN_SCHEMA.validate(response.text)
 
         if data["errorCode"] != 0:
             raise PluginError(
@@ -159,22 +157,18 @@ class RTBF(Plugin):
             "format": "json",
         }
 
-        response = self.session.http.get(
+        return self.session.http.get(
             self._JWT_URL,
             params=params,
+            schema=self._JWT_SCHEMA,
         )
-
-        data = self._JWT_SCHEMA.validate(response.text)
-
-        return data
 
     def _get_live_stream_id(self, slug, video_id):
-        response = self.session.http.get(
+        return self.session.http.get(
             self._BFF_URL.format(slug=slug, video_id=video_id),
             params={"userAgent": "Chrome-web-3.0"},
+            schema=self._LIVE_SCHEMA,
         )
-
-        return self._LIVE_SCHEMA.validate(response.text)
 
     def _get_redbee_session_token(self) -> str:
         login_token = self._get_rtbf_login_token()
@@ -189,13 +183,11 @@ class RTBF(Plugin):
             "jwt": id_token,
         }
 
-        response = self.session.http.post(
+        return self.session.http.post(
             self._REDBEE_SESSION_URL,
-            headers={"Content-Type": "application/json"},
-            data=json.dumps(payload),
+            json=payload,
+            schema=self._REDBEE_SCHEMA,
         )
-
-        return self._REDBEE_SCHEMA.validate(response.text)
 
     def _get_entitlement(self, stream_id: str, session_token: str):
         params = {
@@ -203,13 +195,12 @@ class RTBF(Plugin):
             "supportedDrms": "widevine",
         }
 
-        response = self.session.http.get(
+        return self.session.http.get(
             self._REDBEE_ENTITLEMENT_URL.format(stream_id=stream_id),
             params=params,
             headers={"Authorization": f"Bearer {session_token}"},
+            schema=self._ENTITLEMENT_SCHEMA,
         )
-
-        return self._ENTITLEMENT_SCHEMA.validate(response.text)
 
     @staticmethod
     def _get_format(formats):
@@ -288,16 +279,16 @@ class RTBF(Plugin):
         self.id = video_id
 
         if license_url:
-            options = Options({
+            options = {
                 "license-url": license_url,
-            })
+            }
 
             if device := self.get_option("widevine-device"):
-                options.set("device", device)
+                options["device"] = device
 
             yield from self.session.streams(
                 f"widevine://{url}",
-                options=options,
+                options=Options(options),
             ).items()
         else:
             path = urlparse(url).path

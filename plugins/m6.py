@@ -284,7 +284,7 @@ class M6(Plugin):
         if drm_type and drm_type != "none":
             token = self._get_upfront_token(token_url, jwt)
 
-            options = Options({
+            options = {
                 "license-url": self._LICENSE_URL,
                 "license-header": {
                     "Host": "lic.drmtoday.com",
@@ -292,14 +292,14 @@ class M6(Plugin):
                 },
                 "license-format": "json",
                 "license-path": ["license"],
-            })
+            }
 
             if device := self.get_option("widevine-device"):
-                options.set("device", device)
+                options["device"] = device
 
             yield from self.session.streams(
                 f"widevine://{manifest}",
-                options=options,
+                options=Options(options),
             ).items()
         else:
             yield from self.session.streams(manifest).items()
