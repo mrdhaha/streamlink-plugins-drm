@@ -8,15 +8,15 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "lxml>=4.6.4,<8",
-    "streamlink>=8.5.0",
+    "lxml==6.2.1",
+    "streamlink==8.6.3",
 ]
 
 [dependency-groups]
 dev = [
-    "ruff==0.16.0",
-    "ty==0.0.64",
-    "mypy[faster-cache]==2.3.0",
+    "ruff==0.17.8",
+    "ty==1.5.0",
+    "mypy[faster-cache]==2.55.0",
 ]
 
 [tool.ruff]
