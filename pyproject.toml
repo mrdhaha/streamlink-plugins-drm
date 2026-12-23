@@ -16,7 +16,7 @@ dependencies = [
 dev = [
     "ruff==0.17.8",
     "ty==1.5.0",
-    "mypy[faster-cache]==2.55.0",
+    "mypy[faster-cache]==2.5.0",
 ]
 
 [tool.ruff]
