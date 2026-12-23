@@ -15,22 +15,10 @@ log = getLogger(__name__)
 
 
 @pluginmatcher(
-    name="live",
+    name="7plus",
     pattern=re.compile(
-        r"https?://(?:www\.)?7plus\.com\.au/live-tv(?:[?#].*)?$",
+        r"https?://(?:www\.)?7plus\.com\.au/[^?#]+(?:[?#].*)?$",
         re.IGNORECASE,
-    ),
-)
-@pluginmatcher(
-    name="vod",
-    pattern=re.compile(
-        r"""
-        https?://(?:www\.)?7plus\.com\.au/
-        (?!live-tv(?:[/?#]|$))[^?#]+
-        (?=\?(?:[^&#]*&)*episode-id=[^&#]+(?:&|\#|$))
-        \?[^#]*(?:\#.*)?$
-        """,
-        re.IGNORECASE | re.VERBOSE,
     ),
 )
 @pluginargument(
@@ -69,9 +57,22 @@ class SevenPlus(Plugin):
         + "Y3RBZGFwdGVyIn0="
     )
 
-    _VERSION_SCHEMA = validate.Schema(
-        re.compile(r'versionNumber:\s*"(?P<version>[^"]+)"'),
-        validate.transform(lambda match: match.group("version")),
+    _PAGE_SCHEMA = validate.Schema(
+        validate.parse_html(),
+        validate.transform(
+            lambda page: {
+                "version": validate.Schema(
+                    validate.xml_xpath_string(
+                        "substring-before(substring-after(string(.//script[contains(text(), 'versionNumber:')][1]), 'versionNumber: \"'), '\"')",
+                    ),
+                    str,
+                ).validate(page),
+                "canonical_url": validate.Schema(
+                    validate.xml_xpath_string(".//link[@rel='canonical'][1]/@href"),
+                    validate.url(),
+                ).validate(page),
+            },
+        ),
     )
 
     _BOOTSTRAP_SCHEMA = validate.Schema(
@@ -274,32 +275,24 @@ class SevenPlus(Plugin):
 
     def _get_streams(self):
         parsed_url = urlparse(self.url)
-        query = parse_qs(parsed_url.query)
 
-        is_live = self.matches["live"]
-        if is_live:
-            self.id = query.get("channel-id", [None])[0]
-            if not self.id:
-                raise PluginError("7plus live URL is missing the channel-id query parameter")
-            log.debug("Resolved 7plus live channel: %s", self.id)
-        elif self.matches["vod"]:
-            self.id = query.get("episode-id", [None])[0]
-            if not self.id:
-                raise PluginError("7plus episode URL is missing the episode-id query parameter")
-
-            log.debug("Resolved 7plus episode ID: %s", self.id)
-        else:
-            raise PluginError("Unsupported 7plus URL")
-
-        platform_version = self.session.http.get(
+        page = self.session.http.get(
             self.url,
-            schema=self._VERSION_SCHEMA,
+            schema=self._PAGE_SCHEMA,
         )
+        platform_version = page["version"]
+        canonical_url = urlparse(page["canonical_url"])
+        is_live = canonical_url.path.rstrip("/") == "/live-tv"
+        if is_live:
+            self.id = parse_qs(canonical_url.query).get("channel-id", [None])[0]
+            if not self.id:
+                raise PluginError("7plus live page is missing the channel-id in its canonical URL")
+            log.debug("Resolved 7plus live channel: %s", self.id)
 
         page_url = str(urlunparse(parsed_url._replace(query="", fragment="")))
         token, postcode = self._get_bearer_token(page_url)
 
-        component_path = "live-tv" if is_live else parsed_url.path.strip("/")
+        component_path = "live-tv" if is_live else canonical_url.path.strip("/")
         if not component_path:
             raise PluginError("7plus episode URL is missing a page slug")
 
@@ -312,13 +305,6 @@ class SevenPlus(Plugin):
         }
         if is_live:
             component_params["channel-id"] = self.id
-        else:
-            component_params.update(
-                {
-                    "episode-id": self.id,
-                    "autoplay": query.get("autoplay", ["false"])[0],
-                },
-            )
 
         component_headers = {
             **self._HEADERS,
@@ -366,15 +352,17 @@ class SevenPlus(Plugin):
         key_systems = widevine_source["key_systems"]
         license_url = key_systems["com.widevine.alpha"]["license_url"]
         manifest_url = widevine_source["src"]
-        license_token = key_systems.get("authorization", {}).get("token")
-        if not license_token:
-            raise PluginError("7plus playback response did not include a Widevine authorization token")
 
         license_headers = {
             **self._HEADERS,
-            "Authorization": f"Bearer {license_token}",
             "Content-Type": "application/octet-stream",
         }
+        if is_live:
+            authorization = key_systems.get("authorization", {})
+            license_token = authorization.get("token") if isinstance(authorization, dict) else None
+            if not license_token:
+                raise PluginError("7plus live playback response did not include a Widevine authorisation token")
+            license_headers["Authorization"] = f"Bearer {license_token}"
 
         license_options = {
             "license-url": license_url,
