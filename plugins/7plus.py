@@ -110,10 +110,9 @@ class SevenPlus(Plugin):
     _MARKET_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
-            "_id": int,
+            validate.optional("_id"): int,
+            validate.optional("message"): str,
         },
-        validate.get("_id"),
-        validate.transform(str),
     )
 
     _LOGIN_SCHEMA = validate.Schema(
@@ -375,30 +374,31 @@ class SevenPlus(Plugin):
         )
         platform_version = page["version"]
         market_postcode = self.get_option("postcode")
+        market_url = cast("str", page["geolocation_url"])
+        market_params = None
+        market_acceptable_status = None
+        market_source = "IP geolocation"
         if market_postcode is not None:
-            log.debug("Resolving 7plus market from provided postcode")
-            geolocation_url = urlparse(cast("str", page["geolocation_url"]))
-            postcode_url = geolocation_url._replace(
+            market_source = f"postcode {market_postcode}"
+            geolocation_url = urlparse(market_url)
+            market_url = geolocation_url._replace(
                 path=geolocation_url.path.replace("/ip/", "/postcode/", 1),
             ).geturl()
-            market_response = self.session.http.get(
-                postcode_url,
-                params={"postcode": market_postcode},
-                acceptable_status=(200, 404, 422),
-                schema=validate.Schema(validate.parse_json(), dict),
-            )
-            if "_id" not in market_response:
-                message = market_response.get("message", "no matching market")
-                raise PluginError(f"7plus market lookup failed for postcode {market_postcode}: {message}")
-            market_id = self._MARKET_SCHEMA.validate(market_response)
-            log.debug("Resolved 7plus market ID: %s", market_id)
-        else:
-            log.debug("Resolving 7plus market from IP geolocation")
-            market_id = self.session.http.get(
-                page["geolocation_url"],
-                schema=self._MARKET_SCHEMA,
-            )
-            log.debug("Resolved 7plus market ID: %s", market_id)
+            market_params = {"postcode": market_postcode}
+            market_acceptable_status = (200, 404, 422)
+
+        log.debug("Resolving 7plus market from %s", market_source)
+        market_response = self.session.http.get(
+            market_url,
+            params=market_params,
+            acceptable_status=market_acceptable_status,
+            schema=self._MARKET_SCHEMA,
+        )
+        if "_id" not in market_response:
+            message = market_response.get("message", "no matching market")
+            raise PluginError(f"7plus market lookup failed for {market_source}: {message}")
+        market_id = str(market_response["_id"])
+        log.debug("Resolved 7plus market ID: %s", market_id)
 
         canonical_url = urlparse(cast("str", page["canonical_url"]))
         is_live = canonical_url.path.rstrip("/") == "/live-tv"
