@@ -77,9 +77,12 @@ class SevenPlus(Plugin):
                     validate.get("version"),
                     str,
                 ).validate(page),
-                "canonical_url": validate.Schema(
-                    validate.xml_xpath_string(".//link[@rel='canonical'][1]/@href"),
-                    validate.url(),
+                "open_graph_url": validate.Schema(
+                    validate.xml_xpath_string(".//meta[@property='og:url'][1]/@content"),
+                    validate.url(
+                        scheme="https",
+                        hostname=validate.any("7plus.com.au", "www.7plus.com.au"),
+                    ),
                 ).validate(page),
                 "geolocation_url": validate.Schema(
                     validate.xml_xpath_string(
@@ -98,7 +101,6 @@ class SevenPlus(Plugin):
             },
         ),
     )
-
     _BOOTSTRAP_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -106,7 +108,6 @@ class SevenPlus(Plugin):
             validate.optional("errorMessage"): str,
         },
     )
-
     _MARKET_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -114,7 +115,6 @@ class SevenPlus(Plugin):
             validate.optional("message"): str,
         },
     )
-
     _LOGIN_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -127,7 +127,6 @@ class SevenPlus(Plugin):
             validate.optional("userInfo"): dict,
         },
     )
-
     _JWT_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -136,7 +135,6 @@ class SevenPlus(Plugin):
             validate.optional("id_token"): str,
         },
     )
-
     _TOKEN_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -144,13 +142,11 @@ class SevenPlus(Plugin):
         },
         validate.get("token"),
     )
-
     _PLAYBACK_URL_SCHEMA = validate.url(
         scheme="https",
         hostname="videoservice.swm.digital",
         path="/playback",
     )
-
     _LIVE_VIDEO_URL_SCHEMA = validate.Schema(
         validate.get("items"),
         [dict],
@@ -193,7 +189,6 @@ class SevenPlus(Plugin):
         ),
         _PLAYBACK_URL_SCHEMA,
     )
-
     _VIDEO_URL_SCHEMA = validate.Schema(
         validate.get("items"),
         [dict],
@@ -226,14 +221,26 @@ class SevenPlus(Plugin):
         ),
         _PLAYBACK_URL_SCHEMA,
     )
-
     _PLAYBACK_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
             "media": {
-                "sources": [dict],
+                "sources": [
+                    {
+                        "src": validate.url(),
+                        validate.optional("key_systems"): {
+                            validate.optional("com.widevine.alpha"): {
+                                "license_url": validate.url(),
+                            },
+                            validate.optional("authorization"): {
+                                validate.optional("token"): str,
+                            },
+                        },
+                    },
+                ],
                 validate.optional("name"): str,
                 validate.optional("custom_fields"): dict,
+                validate.optional("stream_type_drm"): bool,
             },
         },
         validate.get("media"),
@@ -400,30 +407,33 @@ class SevenPlus(Plugin):
         market_id = str(market_response["_id"])
         log.debug("Resolved 7plus market ID: %s", market_id)
 
-        canonical_url = urlparse(cast("str", page["canonical_url"]))
-        is_live = canonical_url.path.rstrip("/") == "/live-tv"
+        open_graph_url = urlparse(cast("str", page["open_graph_url"]))
+        is_live = open_graph_url.path.rstrip("/") == "/live-tv"
+        channel_id = None
         if is_live:
-            self.id = parse_qs(canonical_url.query).get("channel-id", [None])[0]
-            if not self.id:
-                raise PluginError("7plus live page is missing the channel-id in its canonical URL")
+            channel_id = parse_qs(open_graph_url.query).get("channel-id", [None])[0]
+            if not channel_id:
+                raise PluginError("7plus live page is missing the channel-id in its Open Graph URL")
+            self.id = channel_id
             log.debug("Resolved 7plus live channel: %s", self.id)
 
         page_url = parsed_url._replace(query="", fragment="").geturl()
         token, account_postcode = self._get_bearer_token(page_url)
 
-        component_path = "live-tv" if is_live else canonical_url.path.strip("/")
+        component_path = "live-tv" if is_live else open_graph_url.path.strip("/")
         if not component_path:
             raise PluginError("7plus episode URL is missing a page slug")
 
-        component_params = {
+        component_params = dict(parse_qsl(open_graph_url.query, keep_blank_values=True))
+        component_params.update({
             # "platform-id": "Web",
             "market-id": market_id,
             "platform-version": platform_version,
             # "api-version": "4.11",
             # "signedup": "true",
-        }
-        if is_live:
-            component_params["channel-id"] = self.id
+        })
+        if channel_id is not None:
+            component_params["channel-id"] = channel_id
 
         component_headers = {
             **self._HEADERS,
@@ -460,47 +470,55 @@ class SevenPlus(Plugin):
         )
         self.title = playback.get("name")
         self.author = playback.get("custom_fields", {}).get("content_showname")
+        sources = playback["sources"]
 
-        widevine_source = None
-        for source in playback["sources"]:
-            key_systems = source.get("key_systems", {})
-            license_url = key_systems.get("com.widevine.alpha", {}).get("license_url")
-            if source.get("type") in ("application/dash+xml", "application/vnd.apple.mpegurl") and license_url:
-                widevine_source = source
-                break
+        stream_url: str
+        stream_options = Options()
+        if playback.get("stream_type_drm"):
+            widevine_source = None
+            widevine_key_system = None
+            for source in sources:
+                key_systems = source.get("key_systems", {})
+                widevine_key_system = key_systems.get("com.widevine.alpha")
+                if widevine_key_system:
+                    widevine_source = source
+                    break
 
-        if not widevine_source:
-            raise PluginError("7plus playback response did not include a supported Widevine source")
+            if widevine_source is None or widevine_key_system is None:
+                raise PluginError("7plus DRM playback response did not include a supported Widevine source")
 
-        log.debug("Resolved 7plus Widevine source")
-        key_systems = widevine_source["key_systems"]
-        license_url = key_systems["com.widevine.alpha"]["license_url"]
-        manifest_url = widevine_source["src"]
+            log.debug("Resolved 7plus Widevine source")
+            license_url = widevine_key_system["license_url"]
+            stream_url = f"widevine://{widevine_source['src']}"
 
-        license_headers = {
-            **self._HEADERS,
-            # "Content-Type": "application/octet-stream",
-        }
-        if is_live:
-            authorization = key_systems.get("authorization", {})
-            license_token = authorization.get("token") if isinstance(authorization, dict) else None
-            if not license_token:
-                raise PluginError("7plus live playback response did not include a Widevine authorisation token")
-            license_headers["Authorization"] = f"Bearer {license_token}"
+            license_headers = {
+                **self._HEADERS,
+                # "Content-Type": "application/octet-stream",
+            }
+            if is_live:
+                authorization = key_systems.get("authorization")
+                license_token = authorization.get("token") if authorization else None
+                if not license_token:
+                    raise PluginError("7plus live playback response did not include a Widevine authorisation token")
+                license_headers["Authorization"] = f"Bearer {license_token}"
 
-        license_options = {
-            "license-url": license_url,
-            "license-header": license_headers,
-        }
+            license_options = {
+                "license-url": license_url,
+                "license-header": license_headers,
+            }
 
-        if device := self.get_option("widevine-device"):
-            license_options["device"] = device
+            if device := self.get_option("widevine-device"):
+                license_options["device"] = device
 
-        log.debug("Delegating playback to Widevine plugin")
-        yield from self.session.streams(
-            f"widevine://{manifest_url}",
-            options=Options(license_options),
-        ).items()
+            log.debug("Delegating playback to Widevine plugin")
+            stream_options = Options(license_options)
+        else:
+            if not sources:
+                raise PluginError("7plus playback response did not include a supported source")
+            stream_url = sources[0]["src"]
+            log.debug("Resolved 7plus playback source")
+
+        yield from self.session.streams(stream_url, options=stream_options).items()
 
 
 __plugin__ = SevenPlus
