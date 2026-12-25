@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import ClassVar
+from typing import ClassVar, cast
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
 
 from streamlink.logger import getLogger
@@ -34,14 +34,23 @@ log = getLogger(__name__)
     sensitive=True,
 )
 @pluginargument(
+    "postcode",
+    metavar="POSTCODE",
+    help=(
+        "Choose which regional stream to receive using a postcode "
+        + "(e.g. 2000 for Sydney or 3000 for Melbourne)."
+    ),
+)
+@pluginargument(
     "widevine-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class SevenPlus(Plugin):
-    _BASE_URL = "https://7plus.com.au"
-    _BOOTSTRAP_URL = "https://login.7plus.com.au/accounts.webSdkBootstrap"
-    _LOGIN_URL = "https://login.7plus.com.au/accounts.login"
-    _JWT_URL = "https://login.7plus.com.au/accounts.getJWT"
+    _BASE_DOMAIN = "7plus.com.au"
+    _BASE_URL = f"https://{_BASE_DOMAIN}"
+    _BOOTSTRAP_URL = f"https://login.{_BASE_DOMAIN}/accounts.webSdkBootstrap"
+    _LOGIN_URL = f"https://login.{_BASE_DOMAIN}/accounts.login"
+    _JWT_URL = f"https://login.{_BASE_DOMAIN}/accounts.getJWT"
     _TOKEN_URL = f"{_BASE_URL}/auth/token"
     _COMPONENT_URL = "https://component-cdn.swm.digital/content/{slug}"
     _HEADERS: ClassVar[dict[str, str]] = {
@@ -49,13 +58,13 @@ class SevenPlus(Plugin):
         "Referer": f"{_BASE_URL}/",
     }
     _API_KEY = "3_kQ8RSBuBxTSP0b9TM3s3hH015iMCbIbj0NwqdUYzTTAWG1t2kjQgW4AE894-FRBk"
-    _PLAYER_VERSIONS = (
-        "eyJzd21QbGF5ZXIiOiIxLjAuMCIsImJjIjoiNy4zNS4wIiwidmlkZW9qcyI6IjguMjMuMiIs"
-        + "InRodW1ibmFpbHMiOiIxLjAuMCIsImludGVncmFsIjoiMS4wLjAiLCJuaWVsc2VuIjoiMS4wLjAi"
-        + "LCJhZEhvbGlkYXkiOiIxLjAuMCIsInNub3dwbG93IjoiMS4wLjAiLCJzd20tbXV4IjoiMS4wLjAi"
-        + "LCJkcm0iOiIxLjAuMCIsInlvc3BhY2UiOiIxLjAuMCIsImFkYXB0ZXIiOiJCcmlnaHRjb3ZlUmVh"
-        + "Y3RBZGFwdGVyIn0="
-    )
+    # _PLAYER_VERSIONS = (
+    #     "eyJzd21QbGF5ZXIiOiIxLjAuMCIsImJjIjoiNy4zNS4wIiwidmlkZW9qcyI6IjguMjMuMiIs"
+    #     + "InRodW1ibmFpbHMiOiIxLjAuMCIsImludGVncmFsIjoiMS4wLjAiLCJuaWVsc2VuIjoiMS4wLjAi"
+    #     + "LCJhZEhvbGlkYXkiOiIxLjAuMCIsInNub3dwbG93IjoiMS4wLjAiLCJzd20tbXV4IjoiMS4wLjAi"
+    #     + "LCJkcm0iOiIxLjAuMCIsInlvc3BhY2UiOiIxLjAuMCIsImFkYXB0ZXIiOiJCcmlnaHRjb3ZlUmVh"
+    #     + "Y3RBZGFwdGVyIn0="
+    # )
 
     _PAGE_SCHEMA = validate.Schema(
         validate.parse_html(),
@@ -63,13 +72,31 @@ class SevenPlus(Plugin):
             lambda page: {
                 "version": validate.Schema(
                     validate.xml_xpath_string(
-                        "substring-before(substring-after(string(.//script[contains(text(), 'versionNumber:')][1]), 'versionNumber: \"'), '\"')",
+                        ".//script[contains(text(), 'versionNumber')][1]/text()",
                     ),
+                    validate.regex(
+                        re.compile(r"""versionNumber\s*:\s*(?P<q>["'])(?P<version>.+?)(?P=q)"""),
+                    ),
+                    validate.get("version"),
                     str,
                 ).validate(page),
                 "canonical_url": validate.Schema(
                     validate.xml_xpath_string(".//link[@rel='canonical'][1]/@href"),
                     validate.url(),
+                ).validate(page),
+                "geolocation_url": validate.Schema(
+                    validate.xml_xpath_string(
+                        ".//script[contains(text(), 'geolocation_ip')][1]",
+                    ),
+                    validate.regex(
+                        re.compile(r'"geolocation_ip"\s*:\s*"(?P<url>https://market-cdn\.swm\.digital/[^"]+)"'),
+                    ),
+                    validate.get("url"),
+                    validate.url(
+                        scheme="https",
+                        hostname="market-cdn.swm.digital",
+                        path="/v1/market/ip/",
+                    ),
                 ).validate(page),
             },
         ),
@@ -81,6 +108,15 @@ class SevenPlus(Plugin):
             "errorCode": int,
             validate.optional("errorMessage"): str,
         },
+    )
+
+    _MARKET_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        {
+            "_id": int,
+        },
+        validate.get("_id"),
+        validate.transform(str),
     )
 
     _LOGIN_SCHEMA = validate.Schema(
@@ -113,30 +149,85 @@ class SevenPlus(Plugin):
         validate.get("token"),
     )
 
-    _VIDEO_URL_SCHEMA = validate.Schema(
-        validate.get(("items", 0, "buttonPanel", "items")),
-        validate.filter(lambda item: item.get("type") == "playerButton"),
-        validate.get(0),
-        {
-            "videoUrl": validate.url(
-                scheme="https",
-                hostname="videoservice.swm.digital",
-                path="/playback",
-            ),
-        },
-        validate.get("videoUrl"),
+    _PLAYBACK_URL_SCHEMA = validate.url(
+        scheme="https",
+        hostname="videoservice.swm.digital",
+        path="/playback",
     )
 
     _LIVE_VIDEO_URL_SCHEMA = validate.Schema(
-        validate.get(("items", 0)),
-        {
-            "videoUrl": validate.url(
-                scheme="https",
-                hostname="videoservice.swm.digital",
-                path="/playback",
+        validate.get("items"),
+        [dict],
+        validate.any(
+            validate.Schema(
+                validate.filter(
+                    lambda item: item.get("type") == "mediaPlayer"
+                    and (
+                        "videoUrl" in item
+                        or (
+                            isinstance(item.get("items"), list)
+                            and any(
+                                isinstance(media_item, dict) and "videoUrl" in media_item
+                                for media_item in item["items"]
+                            )
+                        )
+                    ),
+                ),
+                validate.get(0),
+                validate.any(
+                    validate.Schema(
+                        validate.get("videoUrl"),
+                        str,
+                    ),
+                    validate.Schema(
+                        validate.get("items"),
+                        [dict],
+                        validate.filter(lambda item: "videoUrl" in item),
+                        validate.get((0, "videoUrl")),
+                        str,
+                    ),
+                ),
             ),
-        },
-        validate.get("videoUrl"),
+            validate.Schema(
+                validate.filter(lambda item: "videoUrl" in item),
+                validate.get((0, "videoUrl")),
+                str,
+            ),
+        ),
+        _PLAYBACK_URL_SCHEMA,
+    )
+
+    _VIDEO_URL_SCHEMA = validate.Schema(
+        validate.get("items"),
+        [dict],
+        validate.any(
+            validate.Schema(
+                validate.filter(
+                    lambda item: (
+                        isinstance(item.get("buttonPanel"), dict)
+                        and isinstance(item["buttonPanel"].get("items"), list)
+                        and any(
+                            isinstance(button, dict) and button.get("type") == "playerButton"
+                            for button in item["buttonPanel"]["items"]
+                        )
+                    ),
+                ),
+                validate.get(0),
+                validate.Schema(
+                    validate.get(("buttonPanel", "items")),
+                    [dict],
+                    validate.filter(lambda item: item.get("type") == "playerButton"),
+                    validate.get((0, "videoUrl")),
+                    str,
+                ),
+            ),
+            validate.Schema(
+                validate.filter(lambda item: "videoUrl" in item),
+                validate.get((0, "videoUrl")),
+                str,
+            ),
+        ),
+        _PLAYBACK_URL_SCHEMA,
     )
 
     _PLAYBACK_SCHEMA = validate.Schema(
@@ -158,15 +249,15 @@ class SevenPlus(Plugin):
         if not username or not password:
             raise PluginError("7plus requires an account. Set --7plus-username and --7plus-password.")
 
-        log.debug("Initialising Gigya web SDK")
+        log.debug("Requesting 7plus account authentication")
         bootstrap = self.session.http.get(
             self._BOOTSTRAP_URL,
             params={
                 "apiKey": self._API_KEY,
                 "pageURL": page_url,
-                "sdk": "js_latest",
-                "sdkBuild": "2491",
-                "format": "json",
+                # "sdk": "js_latest",
+                # "sdkBuild": "2491",
+                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._BOOTSTRAP_SCHEMA,
@@ -180,17 +271,17 @@ class SevenPlus(Plugin):
             data={
                 "loginID": username,
                 "password": password,
-                "sessionExpiration": "7776000",
+                # "sessionExpiration": "7776000",
                 "targetEnv": "jssdk",
-                "include": "profile,data",
-                "includeUserInfo": "true",
-                "lang": "en",
+                # "include": "profile,data",
+                # "includeUserInfo": "true",
+                # "lang": "en",
                 "APIKey": self._API_KEY,
-                "sdk": "js_latest",
-                "authMode": "cookie",
+                # "sdk": "js_latest",
+                # "authMode": "cookie",
                 "pageURL": page_url,
-                "sdkBuild": "2491",
-                "format": "json",
+                # "sdkBuild": "2491",
+                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._LOGIN_SCHEMA,
@@ -203,20 +294,22 @@ class SevenPlus(Plugin):
         if not login_token:
             raise PluginError("7plus login did not return a session token")
 
-        postcode = login.get("profile", {}).get("zip") or login.get("userInfo", {}).get("zip")
+        postcode = login.get("profile", {}).get("zip")
         if not isinstance(postcode, (str, int)) or not str(postcode).strip():
             raise PluginError("7plus login did not return a profile postcode")
 
+        log.debug("7plus account authentication successful")
+        log.debug("Requesting 7plus playback token")
         jwt = self.session.http.post(
             self._JWT_URL,
             data={
                 "APIKey": self._API_KEY,
-                "sdk": "js_latest",
+                # "sdk": "js_latest",
                 "login_token": login_token,
-                "authMode": "cookie",
+                # "authMode": "cookie",
                 "pageURL": page_url,
-                "sdkBuild": "2491",
-                "format": "json",
+                # "sdkBuild": "2491",
+                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._JWT_SCHEMA,
@@ -239,6 +332,7 @@ class SevenPlus(Plugin):
             headers=self._HEADERS,
             schema=self._TOKEN_SCHEMA,
         )
+        log.debug("Resolved 7plus playback token")
         return token, str(postcode)
 
     @staticmethod
@@ -276,12 +370,34 @@ class SevenPlus(Plugin):
     def _get_streams(self):
         parsed_url = urlparse(self.url)
 
+        log.debug("Loading 7plus page metadata")
         page = self.session.http.get(
             self.url,
             schema=self._PAGE_SCHEMA,
         )
         platform_version = page["version"]
-        canonical_url = urlparse(page["canonical_url"])
+        market_postcode = self.get_option("postcode")
+        if market_postcode:
+            log.debug("Resolving 7plus market from provided postcode")
+            geolocation_url = urlparse(str(page["geolocation_url"]))
+            postcode_url = urlunparse(
+                geolocation_url._replace(path=geolocation_url.path.replace("/ip/", "/postcode/", 1)),
+            )
+            market_id = self.session.http.get(
+                postcode_url,
+                params={"postcode": market_postcode},
+                schema=self._MARKET_SCHEMA,
+            )
+            log.debug("Resolved 7plus market ID: %s", market_id)
+        else:
+            log.debug("Resolving 7plus market from IP geolocation")
+            market_id = self.session.http.get(
+                page["geolocation_url"],
+                schema=self._MARKET_SCHEMA,
+            )
+            log.debug("Resolved 7plus market ID: %s", market_id)
+
+        canonical_url = urlparse(cast(str, page["canonical_url"]))
         is_live = canonical_url.path.rstrip("/") == "/live-tv"
         if is_live:
             self.id = parse_qs(canonical_url.query).get("channel-id", [None])[0]
@@ -290,18 +406,18 @@ class SevenPlus(Plugin):
             log.debug("Resolved 7plus live channel: %s", self.id)
 
         page_url = str(urlunparse(parsed_url._replace(query="", fragment="")))
-        token, postcode = self._get_bearer_token(page_url)
+        token, account_postcode = self._get_bearer_token(page_url)
 
         component_path = "live-tv" if is_live else canonical_url.path.strip("/")
         if not component_path:
             raise PluginError("7plus episode URL is missing a page slug")
 
         component_params = {
-            "platform-id": "web",
-            "market-id": "15",
+            # "platform-id": "Web",
+            "market-id": market_id,
             "platform-version": platform_version,
-            "api-version": "4.11",
-            "signedup": "true",
+            # "api-version": "4.11",
+            # "signedup": "true",
         }
         if is_live:
             component_params["channel-id"] = self.id
@@ -313,16 +429,24 @@ class SevenPlus(Plugin):
         if not is_live:
             component_headers["Authorization"] = f"Bearer {token}"
 
+        if is_live:
+            log.debug("Requesting playback metadata for live channel: %s", self.id)
+        else:
+            log.debug("Requesting playback metadata for VOD page: %s", component_path)
         component = self.session.http.get(
             self._COMPONENT_URL.format(slug=component_path),
             params=component_params,
             headers=component_headers,
             schema=validate.Schema(validate.parse_json()),
         )
-        video_url = self._LIVE_VIDEO_URL_SCHEMA.validate(component) if is_live else self._VIDEO_URL_SCHEMA.validate(component)
+        video_url = (
+            self._LIVE_VIDEO_URL_SCHEMA.validate(component)
+            if is_live
+            else self._VIDEO_URL_SCHEMA.validate(component)
+        )
         playback_url = self._prepare_playback_url(
             video_url,
-            postcode,
+            account_postcode,
             is_live=is_live,
         )
 
@@ -331,7 +455,7 @@ class SevenPlus(Plugin):
             headers={
                 **self._HEADERS,
                 "Authorization": f"Bearer {token}",
-                "X-Player-Versions": self._PLAYER_VERSIONS,
+                # "X-Player-Versions": self._PLAYER_VERSIONS,
             },
             schema=self._PLAYBACK_SCHEMA,
         )
@@ -349,13 +473,14 @@ class SevenPlus(Plugin):
         if not widevine_source:
             raise PluginError("7plus playback response did not include a supported Widevine source")
 
+        log.debug("Resolved 7plus Widevine source")
         key_systems = widevine_source["key_systems"]
         license_url = key_systems["com.widevine.alpha"]["license_url"]
         manifest_url = widevine_source["src"]
 
         license_headers = {
             **self._HEADERS,
-            "Content-Type": "application/octet-stream",
+            # "Content-Type": "application/octet-stream",
         }
         if is_live:
             authorization = key_systems.get("authorization", {})
@@ -372,6 +497,7 @@ class SevenPlus(Plugin):
         if device := self.get_option("widevine-device"):
             license_options["device"] = device
 
+        log.debug("Delegating playback to Widevine plugin")
         yield from self.session.streams(
             f"widevine://{manifest_url}",
             options=Options(license_options),
