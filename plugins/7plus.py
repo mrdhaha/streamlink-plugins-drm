@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import uuid
 from typing import ClassVar, cast
-from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from streamlink.logger import getLogger
 from streamlink.options import Options
@@ -36,10 +36,7 @@ log = getLogger(__name__)
 @pluginargument(
     "postcode",
     metavar="POSTCODE",
-    help=(
-        "Choose which regional stream to receive using a postcode "
-        + "(e.g. 2000 for Sydney or 3000 for Melbourne)."
-    ),
+    help=("Choose which regional stream to receive using a postcode " + "(e.g. 2000 for Sydney or 3000 for Melbourne)."),
 )
 @pluginargument(
     "widevine-device",
@@ -161,14 +158,15 @@ class SevenPlus(Plugin):
         validate.any(
             validate.Schema(
                 validate.filter(
-                    lambda item: item.get("type") == "mediaPlayer"
-                    and (
-                        "videoUrl" in item
-                        or (
-                            isinstance(item.get("items"), list)
-                            and any(
-                                isinstance(media_item, dict) and "videoUrl" in media_item
-                                for media_item in item["items"]
+                    lambda item: (
+                        item.get("type") == "mediaPlayer"
+                        and (
+                            "videoUrl" in item
+                            or (
+                                isinstance(item.get("items"), list)
+                                and any(
+                                    isinstance(media_item, dict) and "videoUrl" in media_item for media_item in item["items"]
+                                )
                             )
                         )
                     ),
@@ -365,7 +363,7 @@ class SevenPlus(Plugin):
                 }.items()
                 if key not in dict(query)
             )
-        return str(urlunparse(parsed_url._replace(query=urlencode(query))))
+        return parsed_url._replace(query=urlencode(query)).geturl()
 
     def _get_streams(self):
         parsed_url = urlparse(self.url)
@@ -379,10 +377,10 @@ class SevenPlus(Plugin):
         market_postcode = self.get_option("postcode")
         if market_postcode is not None:
             log.debug("Resolving 7plus market from provided postcode")
-            geolocation_url = urlparse(str(page["geolocation_url"]))
-            postcode_url = urlunparse(
-                geolocation_url._replace(path=geolocation_url.path.replace("/ip/", "/postcode/", 1)),
-            )
+            geolocation_url = urlparse(cast("str", page["geolocation_url"]))
+            postcode_url = geolocation_url._replace(
+                path=geolocation_url.path.replace("/ip/", "/postcode/", 1),
+            ).geturl()
             market_response = self.session.http.get(
                 postcode_url,
                 params={"postcode": market_postcode},
@@ -402,7 +400,7 @@ class SevenPlus(Plugin):
             )
             log.debug("Resolved 7plus market ID: %s", market_id)
 
-        canonical_url = urlparse(cast(str, page["canonical_url"]))
+        canonical_url = urlparse(cast("str", page["canonical_url"]))
         is_live = canonical_url.path.rstrip("/") == "/live-tv"
         if is_live:
             self.id = parse_qs(canonical_url.query).get("channel-id", [None])[0]
@@ -410,7 +408,7 @@ class SevenPlus(Plugin):
                 raise PluginError("7plus live page is missing the channel-id in its canonical URL")
             log.debug("Resolved 7plus live channel: %s", self.id)
 
-        page_url = str(urlunparse(parsed_url._replace(query="", fragment="")))
+        page_url = parsed_url._replace(query="", fragment="").geturl()
         token, account_postcode = self._get_bearer_token(page_url)
 
         component_path = "live-tv" if is_live else canonical_url.path.strip("/")
@@ -444,11 +442,7 @@ class SevenPlus(Plugin):
             headers=component_headers,
             schema=validate.Schema(validate.parse_json()),
         )
-        video_url = (
-            self._LIVE_VIDEO_URL_SCHEMA.validate(component)
-            if is_live
-            else self._VIDEO_URL_SCHEMA.validate(component)
-        )
+        video_url = self._LIVE_VIDEO_URL_SCHEMA.validate(component) if is_live else self._VIDEO_URL_SCHEMA.validate(component)
         playback_url = self._prepare_playback_url(
             video_url,
             account_postcode,
