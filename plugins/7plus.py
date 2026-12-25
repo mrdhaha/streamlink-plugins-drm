@@ -377,17 +377,22 @@ class SevenPlus(Plugin):
         )
         platform_version = page["version"]
         market_postcode = self.get_option("postcode")
-        if market_postcode:
+        if market_postcode is not None:
             log.debug("Resolving 7plus market from provided postcode")
             geolocation_url = urlparse(str(page["geolocation_url"]))
             postcode_url = urlunparse(
                 geolocation_url._replace(path=geolocation_url.path.replace("/ip/", "/postcode/", 1)),
             )
-            market_id = self.session.http.get(
+            market_response = self.session.http.get(
                 postcode_url,
                 params={"postcode": market_postcode},
-                schema=self._MARKET_SCHEMA,
+                acceptable_status=(200, 404, 422),
+                schema=validate.Schema(validate.parse_json(), dict),
             )
+            if "_id" not in market_response:
+                message = market_response.get("message", "no matching market")
+                raise PluginError(f"7plus market lookup failed for postcode {market_postcode}: {message}")
+            market_id = self._MARKET_SCHEMA.validate(market_response)
             log.debug("Resolved 7plus market ID: %s", market_id)
         else:
             log.debug("Resolving 7plus market from IP geolocation")
