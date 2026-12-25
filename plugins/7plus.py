@@ -221,6 +221,61 @@ class SevenPlus(Plugin):
         ),
         _PLAYBACK_URL_SCHEMA,
     )
+    _LIVE_COMPONENT_SCHEMA = validate.Schema(
+        {
+            "items": [
+                {
+                    validate.optional("title"): validate.any(None, str),
+                    validate.optional("analytics"): validate.any(
+                        None,
+                        {
+                            validate.optional("channelName"): validate.any(None, str),
+                        },
+                    ),
+                },
+            ],
+        },
+        validate.transform(
+            lambda component: {
+                "title": component["items"][0].get("title"),
+                "author": (component["items"][0].get("analytics") or {}).get("channelName"),
+            },
+        ),
+    )
+    _VOD_COMPONENT_SCHEMA = validate.Schema(
+        {
+            validate.optional("title"): validate.any(None, str),
+            "items": [
+                {
+                    validate.optional("title"): validate.any(None, str),
+                    validate.optional("subtitle"): validate.any(None, str),
+                    validate.optional("episodePlayerId"): validate.any(None, str),
+                    validate.optional("videoMetadata"): validate.any(
+                        None,
+                        {
+                            validate.optional("videoBref"): validate.any(None, str),
+                            validate.optional("showTitle"): validate.any(None, str),
+                            validate.optional("videoTitle"): validate.any(None, str),
+                            validate.optional("genres"): validate.any(None, [str]),
+                        },
+                    ),
+                    validate.optional("analytics"): validate.any(
+                        None,
+                        {
+                            validate.optional("seriesTitle"): validate.any(None, str),
+                        },
+                    ),
+                    validate.optional("genre"): validate.any(None, [str]),
+                },
+            ],
+        },
+        validate.transform(
+            lambda component: {
+                "title": component.get("title"),
+                "items": component["items"],
+            },
+        ),
+    )
     _PLAYBACK_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -238,8 +293,6 @@ class SevenPlus(Plugin):
                         },
                     },
                 ],
-                validate.optional("name"): str,
-                validate.optional("custom_fields"): dict,
                 validate.optional("stream_type_drm"): bool,
             },
         },
@@ -414,8 +467,7 @@ class SevenPlus(Plugin):
             channel_id = parse_qs(open_graph_url.query).get("channel-id", [None])[0]
             if not channel_id:
                 raise PluginError("7plus live page is missing the channel-id in its Open Graph URL")
-            self.id = channel_id
-            log.debug("Resolved 7plus live channel: %s", self.id)
+            log.debug("Resolved 7plus live channel: %s", channel_id)
 
         page_url = parsed_url._replace(query="", fragment="").geturl()
         token, account_postcode = self._get_bearer_token(page_url)
@@ -446,13 +498,75 @@ class SevenPlus(Plugin):
             log.debug("Requesting playback metadata for live channel: %s", self.id)
         else:
             log.debug("Requesting playback metadata for VOD page: %s", component_path)
+        component_metadata_schema = self._LIVE_COMPONENT_SCHEMA if is_live else self._VOD_COMPONENT_SCHEMA
+        component_schema = validate.Schema(
+            validate.parse_json(),
+            validate.transform(
+                lambda response: {
+                    "response": response,
+                    **component_metadata_schema.validate(response),
+                },
+            ),
+        )
         component = self.session.http.get(
             self._COMPONENT_URL.format(slug=component_path),
             params=component_params,
             headers=component_headers,
-            schema=validate.Schema(validate.parse_json()),
+            schema=component_schema,
         )
-        video_url = self._LIVE_VIDEO_URL_SCHEMA.validate(component) if is_live else self._VIDEO_URL_SCHEMA.validate(component)
+        video_url = (
+            self._LIVE_VIDEO_URL_SCHEMA.validate(component["response"])
+            if is_live
+            else self._VIDEO_URL_SCHEMA.validate(component["response"])
+        )
+        if is_live:
+            self.id = channel_id
+            self.title = component["title"]
+            self.author = component["author"]
+            self.category = "LIVE"
+        else:
+            reference_id = parse_qs(urlparse(video_url).query).get("referenceId", [None])[0]
+            episode_id = component_params.get("episode-id") or (
+                reference_id.removeprefix("ref:") if reference_id else None
+            )
+            metadata_item = next(
+                (
+                    item
+                    for item in component["items"]
+                    if episode_id
+                    and (
+                        item.get("episodePlayerId") == episode_id
+                        or (item.get("videoMetadata") or {}).get("videoBref") == episode_id
+                    )
+                ),
+                {},
+            )
+            video_metadata = metadata_item.get("videoMetadata") or {}
+            self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId")
+            self.title = (
+                video_metadata.get("videoTitle")
+                or metadata_item.get("title")
+                or metadata_item.get("subtitle")
+                or component["title"]
+            )
+            self.author = video_metadata.get("showTitle") or (
+                metadata_item.get("analytics") or {}
+            ).get("seriesTitle")
+            genres = video_metadata.get("genres")
+            if not genres:
+                episode_title = metadata_item.get("title")
+                info_panel = next(
+                    (
+                        item
+                        for item in component["items"]
+                        if episode_title and item.get("title") == episode_title and item.get("genre")
+                    ),
+                    {},
+                )
+                genres = info_panel.get("genre")
+            if genres:
+                self.category = genres[0]
+
         playback_url = self._prepare_playback_url(
             video_url,
             account_postcode,
@@ -468,8 +582,6 @@ class SevenPlus(Plugin):
             },
             schema=self._PLAYBACK_SCHEMA,
         )
-        self.title = playback.get("name")
-        self.author = playback.get("custom_fields", {}).get("content_showname")
         sources = playback["sources"]
 
         stream_url: str
