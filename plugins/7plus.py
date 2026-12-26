@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import ClassVar, cast
+from typing import Any, ClassVar, cast
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
 from streamlink.logger import getLogger
@@ -12,6 +12,10 @@ from streamlink.plugin.api import validate
 
 
 log = getLogger(__name__)
+
+
+def _has_item(items, predicate) -> bool:
+    return isinstance(items, list) and any(isinstance(item, dict) and predicate(item) for item in items)
 
 
 @pluginmatcher(
@@ -36,7 +40,7 @@ log = getLogger(__name__)
 @pluginargument(
     "postcode",
     metavar="POSTCODE",
-    help=("Choose which regional stream to receive using a postcode " + "(e.g. 2000 for Sydney or 3000 for Melbourne)."),
+    help=("Choose which regional stream to receive using a postcode (e.g. 2000 for Sydney or 3000 for Melbourne)."),
 )
 @pluginargument(
     "widevine-device",
@@ -63,51 +67,39 @@ class SevenPlus(Plugin):
     #     + "Y3RBZGFwdGVyIn0="
     # )
 
+    _NULLABLE_STR = validate.any(None, str)
+    _NULLABLE_STR_LIST = validate.any(None, [str])
+
     _PAGE_SCHEMA = validate.Schema(
         validate.parse_html(),
-        validate.transform(
-            lambda page: {
-                "version": validate.Schema(
-                    validate.xml_xpath_string(
-                        ".//script[contains(text(), 'versionNumber')][1]/text()",
-                    ),
-                    validate.regex(
-                        re.compile(r"""versionNumber\s*:\s*(?P<q>["'])(?P<version>.+?)(?P=q)"""),
-                    ),
-                    validate.get("version"),
-                    str,
-                ).validate(page),
-                "open_graph_url": validate.Schema(
-                    validate.xml_xpath_string(".//meta[@property='og:url'][1]/@content"),
-                    validate.url(
-                        scheme="https",
-                        hostname=validate.any("7plus.com.au", "www.7plus.com.au"),
-                    ),
-                ).validate(page),
-                "geolocation_url": validate.Schema(
-                    validate.xml_xpath_string(
-                        ".//script[contains(text(), 'geolocation_ip')][1]",
-                    ),
-                    validate.regex(
-                        re.compile(r'"geolocation_ip"\s*:\s*"(?P<url>https://market-cdn\.swm\.digital/[^"]+)"'),
-                    ),
-                    validate.get("url"),
-                    validate.url(
-                        scheme="https",
-                        hostname="market-cdn.swm.digital",
-                        path="/v1/market/ip/",
-                    ),
-                ).validate(page),
-            },
-        ),
+        validate.union({
+            "version": validate.all(
+                validate.xml_xpath_string(
+                    ".//script[contains(text(), 'versionNumber')][1]/text()",
+                ),
+                validate.regex(
+                    re.compile(r"""versionNumber\s*:\s*(?P<q>["'])(?P<version>.+?)(?P=q)"""),
+                ),
+                validate.get("version"),
+                str,
+            ),
+            "open_graph_url": validate.all(
+                validate.xml_xpath_string(".//meta[@property='og:url'][1]/@content"),
+                validate.url(),
+            ),
+            "geolocation_url": validate.all(
+                validate.xml_xpath_string(
+                    ".//script[contains(text(), 'geolocation_ip')][1]",
+                ),
+                validate.regex(
+                    re.compile(r'"geolocation_ip"\s*:\s*"(?P<url>https://market-cdn\.swm\.digital/[^"]+)"'),
+                ),
+                validate.get("url"),
+                validate.url(),
+            ),
+        }),
     )
-    _BOOTSTRAP_SCHEMA = validate.Schema(
-        validate.parse_json(),
-        {
-            "errorCode": int,
-            validate.optional("errorMessage"): str,
-        },
-    )
+
     _MARKET_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -115,11 +107,21 @@ class SevenPlus(Plugin):
             validate.optional("message"): str,
         },
     )
+
+    _AUTH_RESPONSE_FIELDS: ClassVar[dict] = {
+        "errorCode": int,
+        validate.optional("errorMessage"): str,
+    }
+
+    _BOOTSTRAP_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        _AUTH_RESPONSE_FIELDS,
+    )
+
     _LOGIN_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
-            "errorCode": int,
-            validate.optional("errorMessage"): str,
+            **_AUTH_RESPONSE_FIELDS,
             validate.optional("sessionInfo"): {
                 "login_token": str,
             },
@@ -127,155 +129,137 @@ class SevenPlus(Plugin):
             validate.optional("userInfo"): dict,
         },
     )
+
     _JWT_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
-            "errorCode": int,
-            validate.optional("errorMessage"): str,
+            **_AUTH_RESPONSE_FIELDS,
             validate.optional("id_token"): str,
         },
     )
+
     _TOKEN_SCHEMA = validate.Schema(
         validate.parse_json(),
-        {
-            "token": str,
-        },
         validate.get("token"),
+        str,
+        lambda token: bool(token.strip()),
     )
-    _PLAYBACK_URL_SCHEMA = validate.url(
-        scheme="https",
-        hostname="videoservice.swm.digital",
-        path="/playback",
+
+    _FIRST_VIDEO_URL_SCHEMA = validate.all(
+        validate.filter(lambda item: "videoUrl" in item),
+        validate.get((0, "videoUrl")),
+        str,
     )
-    _LIVE_VIDEO_URL_SCHEMA = validate.Schema(
+
+    _LIVE_VIDEO_URL_SCHEMA = validate.all(
         validate.get("items"),
         [dict],
         validate.any(
-            validate.Schema(
+            validate.all(
                 validate.filter(
                     lambda item: (
                         item.get("type") == "mediaPlayer"
                         and (
                             "videoUrl" in item
-                            or (
-                                isinstance(item.get("items"), list)
-                                and any(
-                                    isinstance(media_item, dict) and "videoUrl" in media_item for media_item in item["items"]
-                                )
+                            or _has_item(
+                                item.get("items"),
+                                lambda child: "videoUrl" in child,
                             )
                         )
                     ),
                 ),
                 validate.get(0),
                 validate.any(
-                    validate.Schema(
-                        validate.get("videoUrl"),
-                        str,
-                    ),
-                    validate.Schema(
+                    validate.all(validate.get("videoUrl"), str),
+                    validate.all(
                         validate.get("items"),
                         [dict],
-                        validate.filter(lambda item: "videoUrl" in item),
-                        validate.get((0, "videoUrl")),
-                        str,
+                        _FIRST_VIDEO_URL_SCHEMA,
                     ),
                 ),
             ),
-            validate.Schema(
-                validate.filter(lambda item: "videoUrl" in item),
-                validate.get((0, "videoUrl")),
-                str,
-            ),
+            _FIRST_VIDEO_URL_SCHEMA,
         ),
-        _PLAYBACK_URL_SCHEMA,
+        validate.url(),
     )
-    _VIDEO_URL_SCHEMA = validate.Schema(
+
+    _VIDEO_URL_SCHEMA = validate.all(
         validate.get("items"),
         [dict],
         validate.any(
-            validate.Schema(
+            validate.all(
                 validate.filter(
                     lambda item: (
-                        isinstance(item.get("buttonPanel"), dict)
-                        and isinstance(item["buttonPanel"].get("items"), list)
-                        and any(
-                            isinstance(button, dict) and button.get("type") == "playerButton"
-                            for button in item["buttonPanel"]["items"]
+                        isinstance(panel := item.get("buttonPanel"), dict)
+                        and _has_item(
+                            panel.get("items"),
+                            lambda button: button.get("type") == "playerButton",
                         )
                     ),
                 ),
                 validate.get(0),
-                validate.Schema(
-                    validate.get(("buttonPanel", "items")),
-                    [dict],
-                    validate.filter(lambda item: item.get("type") == "playerButton"),
-                    validate.get((0, "videoUrl")),
-                    str,
-                ),
-            ),
-            validate.Schema(
-                validate.filter(lambda item: "videoUrl" in item),
+                validate.get(("buttonPanel", "items")),
+                [dict],
+                validate.filter(lambda item: item.get("type") == "playerButton"),
                 validate.get((0, "videoUrl")),
                 str,
             ),
+            _FIRST_VIDEO_URL_SCHEMA,
         ),
-        _PLAYBACK_URL_SCHEMA,
+        validate.url(),
     )
-    _LIVE_COMPONENT_SCHEMA = validate.Schema(
-        {
-            "items": [
-                {
-                    validate.optional("title"): validate.any(None, str),
-                    validate.optional("analytics"): validate.any(
-                        None,
-                        {
-                            validate.optional("channelName"): validate.any(None, str),
-                        },
-                    ),
-                },
-            ],
-        },
-        validate.transform(
-            lambda component: {
-                "title": component["items"][0].get("title"),
-                "author": (component["items"][0].get("analytics") or {}).get("channelName"),
+
+    _LIVE_COMPONENT_SCHEMA = validate.all(
+        validate.get("items"),
+        [
+            {
+                validate.optional("title"): _NULLABLE_STR,
+                validate.optional("analytics"): validate.any(
+                    None,
+                    {
+                        validate.optional("channelName"): _NULLABLE_STR,
+                    },
+                ),
             },
-        ),
+        ],
+        validate.length(1),
+        validate.get(0),
+        validate.union({
+            "title": validate.get("title"),
+            "author": validate.all(
+                validate.get("analytics"),
+                validate.none_or_all(validate.get("channelName")),
+            ),
+        }),
     )
-    _VOD_COMPONENT_SCHEMA = validate.Schema(
-        {
-            validate.optional("title"): validate.any(None, str),
-            "items": [
-                {
-                    validate.optional("title"): validate.any(None, str),
-                    validate.optional("subtitle"): validate.any(None, str),
-                    validate.optional("episodePlayerId"): validate.any(None, str),
-                    validate.optional("videoMetadata"): validate.any(
-                        None,
-                        {
-                            validate.optional("videoBref"): validate.any(None, str),
-                            validate.optional("showTitle"): validate.any(None, str),
-                            validate.optional("videoTitle"): validate.any(None, str),
-                            validate.optional("genres"): validate.any(None, [str]),
-                        },
-                    ),
-                    validate.optional("analytics"): validate.any(
-                        None,
-                        {
-                            validate.optional("seriesTitle"): validate.any(None, str),
-                        },
-                    ),
-                    validate.optional("genre"): validate.any(None, [str]),
-                },
-            ],
-        },
-        validate.transform(
-            lambda component: {
-                "title": component.get("title"),
-                "items": component["items"],
+
+    _VOD_COMPONENT_SCHEMA: ClassVar[dict] = {
+        validate.optional("title"): _NULLABLE_STR,
+        "items": [
+            {
+                validate.optional("title"): _NULLABLE_STR,
+                validate.optional("subtitle"): _NULLABLE_STR,
+                validate.optional("episodePlayerId"): _NULLABLE_STR,
+                validate.optional("videoMetadata"): validate.any(
+                    None,
+                    {
+                        validate.optional("videoBref"): _NULLABLE_STR,
+                        validate.optional("showTitle"): _NULLABLE_STR,
+                        validate.optional("videoTitle"): _NULLABLE_STR,
+                        validate.optional("genres"): _NULLABLE_STR_LIST,
+                    },
+                ),
+                validate.optional("analytics"): validate.any(
+                    None,
+                    {
+                        validate.optional("seriesTitle"): _NULLABLE_STR,
+                    },
+                ),
+                validate.optional("genre"): _NULLABLE_STR_LIST,
             },
-        ),
-    )
+        ],
+    }
+
     _PLAYBACK_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -299,6 +283,13 @@ class SevenPlus(Plugin):
         validate.get("media"),
     )
 
+    @staticmethod
+    def _check_auth_response(response, operation: str) -> None:
+        if response["errorCode"] != 0:
+            raise PluginError(
+                f"7plus {operation} failed: {response.get('errorMessage', 'unknown error')}",
+            )
+
     def _get_bearer_token(self, page_url: str) -> tuple[str, str]:
         username = self.get_option("username")
         password = self.get_option("password")
@@ -320,8 +311,7 @@ class SevenPlus(Plugin):
             schema=self._BOOTSTRAP_SCHEMA,
         )
 
-        if bootstrap["errorCode"] != 0:
-            raise PluginError(f"7plus SDK bootstrap failed: {bootstrap.get('errorMessage', 'unknown error')}")
+        self._check_auth_response(bootstrap, "SDK bootstrap")
 
         login = self.session.http.post(
             self._LOGIN_URL,
@@ -344,8 +334,7 @@ class SevenPlus(Plugin):
             schema=self._LOGIN_SCHEMA,
         )
 
-        if login["errorCode"] != 0:
-            raise PluginError(f"7plus login failed: {login.get('errorMessage', 'unknown error')}")
+        self._check_auth_response(login, "login")
 
         login_token = login.get("sessionInfo", {}).get("login_token")
         if not login_token:
@@ -372,8 +361,7 @@ class SevenPlus(Plugin):
             schema=self._JWT_SCHEMA,
         )
 
-        if jwt["errorCode"] != 0:
-            raise PluginError(f"7plus JWT request failed: {jwt.get('errorMessage', 'unknown error')}")
+        self._check_auth_response(jwt, "JWT request")
 
         id_token = jwt.get("id_token")
         if not id_token:
@@ -405,9 +393,10 @@ class SevenPlus(Plugin):
             "deliveryId": "csai",
         }
         query = [(key, replacements.get(key, value.strip("{}[]"))) for key, value in query]
-        if "tvid" not in dict(query):
+        keys = {key for key, _ in query}
+        if "tvid" not in keys:
             query.append(("tvid", "null"))
-        if "ozid" not in dict(query):
+        if "ozid" not in keys:
             query.append(("ozid", str(uuid.uuid4())))
         if is_live:
             query.extend(
@@ -420,9 +409,109 @@ class SevenPlus(Plugin):
                     "deviceSubType": "desktop",
                     "cp.drmAuth": "true",
                 }.items()
-                if key not in dict(query)
+                if key not in keys
             )
         return parsed_url._replace(query=urlencode(query)).geturl()
+
+    def _set_metadata(
+        self,
+        component,
+        *,
+        is_live: bool,
+        channel_id: str | None,
+        component_params: dict[str, str],
+        video_url: str,
+    ) -> None:
+        if is_live:
+            self.id = channel_id
+            self.title = component.get("title")
+            self.author = component["author"]
+            self.category = "LIVE"
+            return
+
+        reference_id = parse_qs(urlparse(video_url).query).get("referenceId", [None])[0]
+        episode_id = component_params.get("episode-id") or (reference_id.removeprefix("ref:") if reference_id else None)
+        metadata_item: dict[str, Any] = next(
+            (
+                item
+                for item in component["items"]
+                if episode_id
+                and (
+                    item.get("episodePlayerId") == episode_id
+                    or (item.get("videoMetadata") or {}).get("videoBref") == episode_id
+                )
+            ),
+            {},
+        )
+        video_metadata = metadata_item.get("videoMetadata") or {}
+        self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId")
+        self.title = (
+            video_metadata.get("videoTitle")
+            or metadata_item.get("title")
+            or metadata_item.get("subtitle")
+            or component.get("title")
+        )
+        self.author = video_metadata.get("showTitle") or (metadata_item.get("analytics") or {}).get("seriesTitle")
+        genres = video_metadata.get("genres")
+        if not genres:
+            episode_title = metadata_item.get("title")
+            info_panel: dict[str, Any] = next(
+                (
+                    item
+                    for item in component["items"]
+                    if episode_title and item.get("title") == episode_title and item.get("genre")
+                ),
+                {},
+            )
+            genres = info_panel.get("genre")
+        if genres:
+            self.category = genres[0]
+
+    def _get_playback_streams(self, playback, *, is_live: bool):
+        sources = playback["sources"]
+
+        stream_url: str
+        stream_options = Options()
+        if playback.get("stream_type_drm"):
+            for source in sources:
+                key_systems = source.get("key_systems", {})
+                if widevine_key_system := key_systems.get("com.widevine.alpha"):
+                    break
+            else:
+                raise PluginError("7plus DRM playback response did not include a supported Widevine source")
+
+            log.debug("Resolved 7plus Widevine source")
+            license_url = widevine_key_system["license_url"]
+            stream_url = f"widevine://{source['src']}"
+
+            license_headers = {
+                **self._HEADERS,
+                # "Content-Type": "application/octet-stream",
+            }
+            if is_live:
+                authorization = key_systems.get("authorization")
+                license_token = authorization.get("token") if authorization else None
+                if not license_token:
+                    raise PluginError("7plus live playback response did not include a Widevine authorisation token")
+                license_headers["Authorization"] = f"Bearer {license_token}"
+
+            license_options = {
+                "license-url": license_url,
+                "license-header": license_headers,
+            }
+
+            if device := self.get_option("widevine-device"):
+                license_options["device"] = device
+
+            log.debug("Delegating playback to Widevine plugin")
+            stream_options = Options(license_options)
+        else:
+            if not sources:
+                raise PluginError("7plus playback response did not include a supported source")
+            stream_url = sources[0]["src"]
+            log.debug("Resolved 7plus playback source")
+
+        yield from self.session.streams(stream_url, options=stream_options).items()
 
     def _get_streams(self):
         parsed_url = urlparse(self.url)
@@ -461,7 +550,11 @@ class SevenPlus(Plugin):
         log.debug("Resolved 7plus market ID: %s", market_id)
 
         open_graph_url = urlparse(cast("str", page["open_graph_url"]))
-        is_live = open_graph_url.path.rstrip("/") == "/live-tv"
+        component_path = open_graph_url.path.strip("/")
+        if not component_path:
+            raise PluginError("7plus episode URL is missing a page slug")
+
+        is_live = component_path == "/live-tv"
         channel_id = None
         if is_live:
             channel_id = parse_qs(open_graph_url.query).get("channel-id", [None])[0]
@@ -471,10 +564,6 @@ class SevenPlus(Plugin):
 
         page_url = parsed_url._replace(query="", fragment="").geturl()
         token, account_postcode = self._get_bearer_token(page_url)
-
-        component_path = "live-tv" if is_live else open_graph_url.path.strip("/")
-        if not component_path:
-            raise PluginError("7plus episode URL is missing a page slug")
 
         component_params = dict(parse_qsl(open_graph_url.query, keep_blank_values=True))
         component_params.update({
@@ -495,77 +584,28 @@ class SevenPlus(Plugin):
             component_headers["Authorization"] = f"Bearer {token}"
 
         if is_live:
-            log.debug("Requesting playback metadata for live channel: %s", self.id)
+            log.debug("Requesting playback metadata for live channel: %s", channel_id)
         else:
             log.debug("Requesting playback metadata for VOD page: %s", component_path)
-        component_metadata_schema = self._LIVE_COMPONENT_SCHEMA if is_live else self._VOD_COMPONENT_SCHEMA
-        component_schema = validate.Schema(
-            validate.parse_json(),
-            validate.transform(
-                lambda response: {
-                    "response": response,
-                    **component_metadata_schema.validate(response),
-                },
-            ),
-        )
-        component = self.session.http.get(
+        component, video_url = self.session.http.get(
             self._COMPONENT_URL.format(slug=component_path),
             params=component_params,
             headers=component_headers,
-            schema=component_schema,
+            schema=validate.Schema(
+                validate.parse_json(),
+                validate.union((
+                    self._LIVE_COMPONENT_SCHEMA if is_live else self._VOD_COMPONENT_SCHEMA,
+                    self._LIVE_VIDEO_URL_SCHEMA if is_live else self._VIDEO_URL_SCHEMA,
+                )),
+            ),
         )
-        video_url = (
-            self._LIVE_VIDEO_URL_SCHEMA.validate(component["response"])
-            if is_live
-            else self._VIDEO_URL_SCHEMA.validate(component["response"])
+        self._set_metadata(
+            component,
+            is_live=is_live,
+            channel_id=channel_id,
+            component_params=component_params,
+            video_url=video_url,
         )
-        if is_live:
-            self.id = channel_id
-            self.title = component["title"]
-            self.author = component["author"]
-            self.category = "LIVE"
-        else:
-            reference_id = parse_qs(urlparse(video_url).query).get("referenceId", [None])[0]
-            episode_id = component_params.get("episode-id") or (
-                reference_id.removeprefix("ref:") if reference_id else None
-            )
-            metadata_item = next(
-                (
-                    item
-                    for item in component["items"]
-                    if episode_id
-                    and (
-                        item.get("episodePlayerId") == episode_id
-                        or (item.get("videoMetadata") or {}).get("videoBref") == episode_id
-                    )
-                ),
-                {},
-            )
-            video_metadata = metadata_item.get("videoMetadata") or {}
-            self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId")
-            self.title = (
-                video_metadata.get("videoTitle")
-                or metadata_item.get("title")
-                or metadata_item.get("subtitle")
-                or component["title"]
-            )
-            self.author = video_metadata.get("showTitle") or (
-                metadata_item.get("analytics") or {}
-            ).get("seriesTitle")
-            genres = video_metadata.get("genres")
-            if not genres:
-                episode_title = metadata_item.get("title")
-                info_panel = next(
-                    (
-                        item
-                        for item in component["items"]
-                        if episode_title and item.get("title") == episode_title and item.get("genre")
-                    ),
-                    {},
-                )
-                genres = info_panel.get("genre")
-            if genres:
-                self.category = genres[0]
 
         playback_url = self._prepare_playback_url(
             video_url,
@@ -582,55 +622,7 @@ class SevenPlus(Plugin):
             },
             schema=self._PLAYBACK_SCHEMA,
         )
-        sources = playback["sources"]
-
-        stream_url: str
-        stream_options = Options()
-        if playback.get("stream_type_drm"):
-            widevine_source = None
-            widevine_key_system = None
-            for source in sources:
-                key_systems = source.get("key_systems", {})
-                widevine_key_system = key_systems.get("com.widevine.alpha")
-                if widevine_key_system:
-                    widevine_source = source
-                    break
-
-            if widevine_source is None or widevine_key_system is None:
-                raise PluginError("7plus DRM playback response did not include a supported Widevine source")
-
-            log.debug("Resolved 7plus Widevine source")
-            license_url = widevine_key_system["license_url"]
-            stream_url = f"widevine://{widevine_source['src']}"
-
-            license_headers = {
-                **self._HEADERS,
-                # "Content-Type": "application/octet-stream",
-            }
-            if is_live:
-                authorization = key_systems.get("authorization")
-                license_token = authorization.get("token") if authorization else None
-                if not license_token:
-                    raise PluginError("7plus live playback response did not include a Widevine authorisation token")
-                license_headers["Authorization"] = f"Bearer {license_token}"
-
-            license_options = {
-                "license-url": license_url,
-                "license-header": license_headers,
-            }
-
-            if device := self.get_option("widevine-device"):
-                license_options["device"] = device
-
-            log.debug("Delegating playback to Widevine plugin")
-            stream_options = Options(license_options)
-        else:
-            if not sources:
-                raise PluginError("7plus playback response did not include a supported source")
-            stream_url = sources[0]["src"]
-            log.debug("Resolved 7plus playback source")
-
-        yield from self.session.streams(stream_url, options=stream_options).items()
+        yield from self._get_playback_streams(playback, is_live=is_live)
 
 
 __plugin__ = SevenPlus
