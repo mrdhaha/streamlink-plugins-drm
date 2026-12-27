@@ -5,16 +5,24 @@ import random
 import re
 import secrets
 import uuid
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from hashlib import sha256
+from platform import machine, system
+from threading import Event, Lock, Thread
 from time import time
 from typing import ClassVar
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit
 
 import urllib3
 from requests.adapters import HTTPAdapter
+from streamlink import StreamError
 from streamlink.logger import getLogger
+from streamlink.options import Options
 from streamlink.plugin import Plugin, PluginError, pluginargument, pluginmatcher
 from streamlink.plugin.api import validate
+from streamlink.stream.dash import DASHStream
+from streamlink.stream.stream import Stream, StreamIO
 
 
 log = getLogger(__name__)
@@ -57,9 +65,117 @@ class KayoSportsAdapter(HTTPAdapter):
         return super().init_poolmanager(*args, **kwargs)
 
 
+class KayoSportsStreamIO(StreamIO):
+    def __init__(self, fd, resources: ExitStack, failed: Event):
+        super().__init__()
+        self._fd = fd
+        self._resources = resources
+        self._failed = failed
+        self._close_lock = Lock()
+        self._closing = False
+
+    def readable(self):
+        return not self.closed
+
+    def read(self, size=-1):
+        if self.closed or self._closing:
+            return b""
+
+        try:
+            if self._failed.is_set():
+                raise OSError("Playback lock refresh failed")
+
+            data = self._fd.read(size)
+
+            if self._failed.is_set():
+                raise OSError("Playback lock refresh failed")
+
+            if not data and size != 0:
+                self.close()
+
+            return data
+
+        except BaseException:
+            with suppress(Exception):
+                self.close()
+            raise
+
+    def close(self):
+        with self._close_lock:
+            if self.closed or self._closing:
+                return
+
+            self._closing = True
+
+        try:
+            self._resources.close()
+        finally:
+            super().close()
+
+
+class KayoSportsStream(Stream):
+    __shortname__ = "dash"
+
+    def __init__(
+        self,
+        plugin: KayoSports,
+        asset_id: str,
+        name: str,
+        dazn_id: str,
+        profile_id: str,
+    ):
+        super().__init__(plugin.session)
+        self.plugin = plugin
+        self.asset_id = asset_id
+        self.name = name
+        self.dazn_id = dazn_id
+        self.profile_id = profile_id
+
+    def open(self):
+        try:
+            auth, profile_id = self.plugin._ensure_authenticated()
+            dazn_id = auth["claims"]["user"]
+
+            if (dazn_id, profile_id) != (self.dazn_id, self.profile_id):
+                raise StreamError("Kayo Sports account or profile changed")
+
+            with ExitStack() as resources:
+                streams, failed = resources.enter_context(
+                    self.plugin._playback_streams(
+                        self.asset_id,
+                        auth,
+                        profile_id,
+                    ),
+                )
+
+                if failed.is_set():
+                    raise StreamError("Playback lock refresh failed")
+
+                if self.name not in streams:
+                    raise StreamError("Selected quality no longer available")
+
+                fd = streams[self.name].open()
+                resources.callback(fd.close)
+
+                return KayoSportsStreamIO(
+                    fd,
+                    resources.pop_all(),
+                    failed,
+                )
+
+        except PluginError as err:
+            raise StreamError(str(err)) from err
+
+
 @pluginmatcher(
     name="kayosports",
-    pattern=re.compile(r"https?://(?:www\.)?kayosports\.com\.au(?:[/?#]|$)", re.IGNORECASE),
+    pattern=re.compile(
+        r"https?://(?:www\.)?kayosports\.com\.au/en-AU/home/"
+        r"(?P<event_id>[a-z0-9]+)"
+        r"(?:/(?P<asset_id>[a-z0-9]+))?"
+        r"/?(?:[?#].*)?$",
+        re.IGNORECASE,
+    ),
 )
 @pluginargument(
     "username",
@@ -78,6 +194,17 @@ class KayoSportsAdapter(HTTPAdapter):
     metavar="NAME_OR_ID",
     help="Kayo Sports profile name or ID. Defaults to the sole profile or the root profile.",
 )
+@pluginargument(
+    "capabilities",
+    metavar="CAPABILITY[,CAPABILITY,...]",
+    type="comma_list",
+    default=["hevc", "dd", "ddp"],
+    help="Optional playback capabilities (mta is always enabled; defaults match Kodi's H265, AC3, and EC3 settings).",
+)
+@pluginargument(
+    "widevine-device",
+    help="Path to the Widevine device (.wvd) file.",
+)
 class KayoSports(Plugin):
     _BASE_URL = "https://kayosports.com.au"
     _AUTH_URL = "https://authentication-prod.ar.indazn.com"
@@ -85,6 +212,9 @@ class KayoSports(Plugin):
     _USER_PROFILE_URL = "https://user-profile.ar.indazn.com/v4/UserProfile"
     _SWITCH_PROFILE_URL = f"{_AUTH_URL}/v1/SwitchProfile"
     _REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
+    _EVENT_URL = "https://event.discovery.indazn.com/jp/v7/Event"
+    _PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
+    _LOCK_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock/"
 
     _BRAND = "kayo"
     _USER_AGENT = "Dalvik/2.1.0 (Linux; U; Android 12; SHIELD Android TV Build/SR1A.211012.001)"
@@ -92,6 +222,42 @@ class KayoSports(Plugin):
         "Origin": _BASE_URL,
         "User-Agent": _USER_AGENT,
         "x-brand": _BRAND,
+    }
+    _PLAYER_PARAMS: ClassVar[dict[str, str]] = {
+        "AppVersion": "0.150.3",
+        "DrmType": "WIDEVINE",
+        "Format": "MPEG-DASH",
+        "PlayerId": "@dazn/peng-html5-core/web/web",
+        "Platform": "web",
+        "Model": "unknown",
+        "Secure": "true",
+        "Manufacturer": "unknown",
+        "PlayReadyInitiator": "false",
+        "LanguageCode": "en",
+    }
+    _DEFAULT_CAPABILITIES = ("hevc", "dd", "ddp")
+    _SUPPORTED_CAPABILITIES = frozenset(("mta", "hevc", "dd", "ddp"))
+    _LICENSE_USER_AGENT = "Mozilla/5.0 ({platform}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    _LICENSE_CLIENT_HINTS: ClassVar[dict[str, str]] = {
+        "sec-ch-ua": '"Not:A-Brand";v="8", "Chromium";v="156", "Google Chrome";v="156"',
+        "sec-ch-ua-mobile": "?0",
+    }
+    _LICENSE_UA_FAMILIES: ClassVar[dict[str, tuple[str, str | None]]] = {
+        "Linux": ("X11; Linux {arch}", '"Linux"'),
+        "ChromeOS": ("X11; CrOS {arch} 14541.0.0", '"Chrome OS"'),
+        "Windows": ("Windows NT 10.0; Win64; x64", '"Windows"'),
+        "MacOSX": ("Macintosh; Intel Mac OS X 10_15_7", None),
+    }
+    _LICENSE_UA_ARCHS: ClassVar[dict[str, str]] = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "i386": "i686",
+        "i686": "i686",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+        "armv7": "armv7l",
+        "armv7l": "armv7l",
+        "armv6l": "armv7l",
     }
 
     _CACHE_EXPIRES_AT = datetime.max.replace(tzinfo=timezone.utc)
@@ -163,10 +329,182 @@ class KayoSports(Plugin):
         ],
     )
 
+    _EVENT_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        {
+            "AssetId": str,
+        },
+        validate.get("AssetId"),
+    )
+
+    _PLAYBACK_RESPONSE_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        dict,
+    )
+
+    _PLAYBACK_SCHEMA = validate.Schema(
+        {
+            "Asset": {
+                "Title": str,
+            },
+            "PlaybackDetails": validate.all(
+                [
+                    {
+                        "CdnName": str,
+                        "ManifestUrl": validate.url(),
+                        validate.optional("LaUrl"): validate.any(None, validate.url()),
+                        validate.optional("Resolution"): validate.any(None, str, int),
+                        validate.optional("CdnToken"): validate.any(
+                            None,
+                            {
+                                "Name": str,
+                                "Value": str,
+                            },
+                        ),
+                    },
+                ],
+                lambda details: bool(details),
+            ),
+        },
+    )
+
+    _PLAYBACK_LOCK_SCHEMA = validate.Schema(
+        {
+            validate.optional("PlaybackLock"): validate.any(
+                None,
+                {
+                    "LockId": validate.all(
+                        str,
+                        lambda value: bool(value.strip()),
+                    ),
+                    validate.optional("UpdateLockIntervalSeconds"): object,
+                },
+            ),
+        },
+        validate.transform(lambda response: response.get("PlaybackLock")),
+    )
+
+    _PLAYBACK_LOCK_INTERVAL_SCHEMA = validate.Schema(
+        validate.any(int, str),
+        validate.transform(str),
+        lambda value: value.isascii() and value.isdecimal(),
+        validate.transform(int),
+        lambda value: value > 0,
+    )
+
+    _PLAYBACK_LOCK_REFRESH_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        {
+            "LockId": validate.all(
+                str,
+                lambda value: bool(value.strip()),
+            ),
+        },
+        validate.get("LockId"),
+    )
+
+    _MANIFEST_SCHEMA = validate.Schema(
+        validate.parse_xml(ignore_ns=True),
+        lambda root: root.tag == "MPD",
+        validate.union({
+            "type": validate.transform(
+                lambda root: root.get("type", "static"),
+            ),
+            "protected": validate.transform(
+                lambda root: bool(root.xpath(".//ContentProtection")),
+            ),
+        }),
+    )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.session.http.headers.update(self._HEADERS)
         self.session.http.mount("https://", KayoSportsAdapter())
+
+    @staticmethod
+    def _http_status(error: PluginError) -> int | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+        return response.status_code if response is not None else None
+
+    @staticmethod
+    def _without_query_param(url: str, name: str) -> str:
+        parsed = urlsplit(url)
+
+        query = "&".join(
+            part
+            for part in parsed.query.split("&")
+            if unquote_plus(part.partition("=")[0]) != name
+        )
+
+        return parsed._replace(query=query).geturl()
+
+    @classmethod
+    def _license_headers(cls, dazn_id: str) -> dict[str, str]:
+        return {
+            "User-Agent": cls._USER_AGENT,
+            "X-BRAND": cls._BRAND.upper(),
+            "X-DAZNID": dazn_id,
+        }
+
+    @classmethod
+    def _resolve_license_headers(
+        cls,
+        headers,
+        context,
+    ) -> dict[str, str]:
+        family = context.get("widevine_client_info_platform_name")
+        architecture = context.get("widevine_client_info_architecture_name")
+
+        platform = cls._LICENSE_UA_FAMILIES.get(family)
+
+        if platform is None:
+            return headers
+
+        platform_token, hint_platform = platform
+
+        headers["User-Agent"] = cls._LICENSE_USER_AGENT.format(
+            platform=platform_token.format(
+                arch=cls._LICENSE_UA_ARCHS.get(architecture, "x86_64"),
+            ),
+        )
+        if hint_platform:
+            headers.update(cls._LICENSE_CLIENT_HINTS)
+            headers["sec-ch-ua-platform"] = hint_platform
+
+        return headers
+
+    @staticmethod
+    def _uncap_manifest(url: str, max_height: int = 32767) -> str:
+        parsed = urlsplit(url)
+        query = [
+            (
+                key,
+                re.sub(r"(video_height:\d+)-\d+", rf"\g<1>-{max_height}", value)
+                if key == "aws.manifestfilter"
+                else value,
+            )
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        ]
+
+        return parsed._replace(query=urlencode(query)).geturl()
+
+    def _get_capabilities(self) -> str:
+        selected = self.get_option("capabilities") or self._DEFAULT_CAPABILITIES
+        if isinstance(selected, str):
+            selected = [selected]
+
+        capabilities = [capability.strip().lower() for capability in selected if capability.strip()]
+        unsupported = set(capabilities) - self._SUPPORTED_CAPABILITIES
+        if unsupported:
+            raise PluginError(
+                f"Unsupported Kayo playback capabilities: {', '.join(sorted(unsupported))}",
+            )
+
+        return ",".join(dict.fromkeys(("mta", *capabilities)))
+
+    @staticmethod
+    def _account_key(username: str) -> str:
+        return sha256(username.strip().casefold().encode()).hexdigest()
 
     def _get_device_id(self) -> str:
         device_id = self.cache.get("device_id")
@@ -177,20 +515,14 @@ class KayoSports(Plugin):
         return device_id
 
     @staticmethod
-    def _account_key(username: str) -> str:
-        return sha256(username.strip().casefold().encode()).hexdigest()
-
-    def _set_authentication(self, auth: dict) -> None:
-        self.session.http.headers.update({
+    def _auth_headers(auth: dict) -> dict[str, str]:
+        return {
             "Authorization": f"Bearer {auth['token']}",
             "X-DaznId": auth["claims"]["user"],
-        })
+        }
 
     def _clear_authentication(self) -> None:
         self.cache.set("auth", None, expires=0)
-
-        for name in ("Authorization", "X-DaznId"):
-            self.session.http.headers.pop(name, None)
 
     def _load_authentication(self, username: str) -> dict | None:
         cached = self.cache.get("auth")
@@ -212,7 +544,6 @@ class KayoSports(Plugin):
             "claims": claims,
         })
 
-        self._set_authentication(auth)
         return auth
 
     def _save_authentication(
@@ -246,21 +577,20 @@ class KayoSports(Plugin):
 
         self.cache.set("auth", record, expires_at=self._CACHE_EXPIRES_AT)
 
-        auth = {**record, "claims": claims}
-        self._set_authentication(auth)
-        return auth
+        return {**record, "claims": claims}
 
-    @staticmethod
-    def _http_status(error: PluginError) -> int | None:
-        response = getattr(getattr(error, "err", None), "response", None)
-        return response.status_code if response is not None else None
-
-    def _refresh_authentication(self, auth: dict) -> dict | None:
-        log.debug("Refreshing Kayo Sports authentication")
+    def _refresh_authentication(
+            self,
+            auth: dict,
+            *,
+            profile_id: str | None = None,
+    ) -> dict | None:
+        log.debug("Refreshing authentication")
 
         try:
             response = self.session.http.post(
                 self._REFRESH_URL,
+                headers=self._auth_headers(auth),
                 json={"DeviceId": auth["device_id"]},
                 allow_redirects=False,
                 schema=self._AUTH_SCHEMA,
@@ -270,8 +600,11 @@ class KayoSports(Plugin):
                 raise
 
             self._clear_authentication()
-            log.debug("Kayo Sports session could not be refreshed")
+            log.debug("Session could not be refreshed")
             return None
+
+        if profile_id is not None and response[0][1].get("profileId") != profile_id:
+            raise PluginError("Refreshed token did not match the active profile")
 
         return self._save_authentication(
             response,
@@ -280,21 +613,28 @@ class KayoSports(Plugin):
             previous=auth,
         )
 
-    def _select_profile(self, profiles: list[dict]) -> str:
-        if not profiles:
-            raise PluginError("No Kayo Sports profiles were available on the account.")
+    def _renew_authentication(
+            self,
+            auth: dict,
+            *,
+            force: bool = False,
+            profile_id: str | None = None,
+    ) -> dict | None:
+        expires_in = auth["claims"]["exp"] - time()
 
-        if requested := self.get_option("profile"):
-            matches = [p for p in profiles if p["profileId"] == requested] or [
-                p for p in profiles if (p.get("profileName") or "").casefold() == requested.casefold()
-            ]
-        else:
-            matches = profiles if len(profiles) == 1 else [p for p in profiles if p.get("isRootProfile")]
+        if auth["refreshable"] and (
+                force or expires_in <= self._REFRESH_MARGIN
+        ):
+            return self._refresh_authentication(
+                auth,
+                profile_id=profile_id,
+            )
 
-        if len(matches) != 1:
-            raise PluginError("Kayo Sports profile not found or ambiguous. Specify a unique --kayosports-profile.")
+        if force or expires_in <= 0:
+            self._clear_authentication()
+            return None
 
-        return matches[0]["profileId"]
+        return auth
 
     def _sign_in(self, username: str, password: str | None) -> dict:
         if not username or not password:
@@ -326,105 +666,432 @@ class KayoSports(Plugin):
             device_id,
         )
 
-    def _ensure_authenticated(self) -> tuple[str, str, str]:
-        headers = self.session.http.headers
-        previous_headers = {
-            name: headers.pop(name, None)
-            for name in ("Authorization", "X-DaznId")
-        }
+    def _select_profile(self, profiles: list[dict]) -> str:
+        if not profiles:
+            raise PluginError("No profiles were available on the account.")
 
-        try:
-            username = (self.get_option("username") or "").strip()
-            password = self.get_option("password")
+        if requested := self.get_option("profile"):
+            matches = [p for p in profiles if p["profileId"] == requested] or [
+                p for p in profiles if (p.get("profileName") or "").casefold() == requested.casefold()
+            ]
+        else:
+            matches = profiles if len(profiles) == 1 else [p for p in profiles if p.get("isRootProfile")]
 
-            auth = self._load_authentication(username)
-            refreshed = False
-            fresh = False
+        if len(matches) != 1:
+            raise PluginError("Profile not found or ambiguous. Specify a unique --kayosports-profile.")
 
-            if auth:
-                expires_in = auth["claims"]["exp"] - time()
+        return matches[0]["profileId"]
 
-                if auth["refreshable"] and expires_in <= self._REFRESH_MARGIN:
-                    auth = self._refresh_authentication(auth)
-                    refreshed = auth is not None
-                elif expires_in <= 0:
+    def _ensure_authenticated(self) -> tuple[dict, str]:
+        username = (self.get_option("username") or "").strip()
+        password = self.get_option("password")
+
+        cached = self._load_authentication(username)
+        auth = self._renew_authentication(cached) if cached else None
+
+        refreshed = auth is not None and auth is not cached
+        fresh = auth is None
+
+        if auth is None:
+            auth = self._sign_in(username, password)
+        elif not refreshed:
+            log.debug("Using cached authentication")
+
+        log.debug("Retrieving user profiles")
+
+        for attempt in range(2):
+            try:
+                profiles = self.session.http.get(
+                    self._USER_PROFILE_URL,
+                    headers=self._auth_headers(auth),
+                    allow_redirects=False,
+                    schema=self._PROFILES_SCHEMA,
+                )
+            except PluginError as error:
+                if self._http_status(error) != 401:
+                    raise
+
+                if attempt or fresh:
+                    self._clear_authentication()
+                    raise
+
+                if not refreshed:
+                    auth = self._renew_authentication(auth, force=True)
+                else:
                     self._clear_authentication()
                     auth = None
-                else:
-                    log.debug("Using cached Kayo Sports authentication")
+
+                if auth is None:
+                    auth = self._sign_in(username, password)
+                    fresh = True
+            else:
+                break
+
+        profile_id = self._select_profile(profiles)
+
+        if fresh or auth["claims"].get("profileId") != profile_id:
+            log.debug("Selecting profile")
+
+            response = self.session.http.post(
+                self._SWITCH_PROFILE_URL,
+                headers={
+                    **self._auth_headers(auth),
+                    "X-Session-Id": str(uuid.uuid4()),
+                },
+                json={
+                    "brand": self._BRAND,
+                    "profileId": profile_id,
+                },
+                allow_redirects=False,
+                schema=self._AUTH_SCHEMA,
+            )
+
+            if response[0][1].get("profileId") != profile_id:
+                raise PluginError("Profile token did not match the selected profile.")
+
+            auth = self._save_authentication(
+                response,
+                auth["account"],
+                auth["device_id"],
+                previous=auth,
+            )
+
+        return auth, profile_id
+
+    def _resolve_asset_id(self, dazn_id: str) -> str:
+        if asset_id := self.match.group("asset_id"):
+            return asset_id
+
+        event_id = self.match.group("event_id")
+        log.debug("Resolving event: %s", event_id)
+
+        return self.session.http.get(
+            self._EVENT_URL,
+            params={
+                "id": event_id,
+                "country": "au",
+                "languageCode": "en",
+                "openBrowse": "false",
+                "brand": self._BRAND,
+            },
+            headers={
+                "X-DaznId": dazn_id,
+                "X-Session-Id": str(uuid.uuid4()),
+            },
+            schema=self._EVENT_SCHEMA,
+        )
+
+    @contextmanager
+    def _playback_streams(
+            self,
+            asset_id: str,
+            auth: dict,
+            profile_id: str,
+    ):
+        try:
+            data = self._get_playback(
+                asset_id,
+                profile_id,
+                auth,
+            )
+        except PluginError as error:
+            if self._http_status(error) != 401:
+                raise
+
+            auth = self._renew_authentication(
+                auth,
+                force=True,
+                profile_id=profile_id,
+            )
 
             if auth is None:
-                auth = self._sign_in(username, password)
-                fresh = True
+                raise PluginError(
+                    "Authentication could not be renewed. "
+                    "Sign in again using your Kayo Sports credentials."
+                ) from error
 
-            log.debug("Retrieving Kayo Sports user profiles")
+            data = self._get_playback(
+                asset_id,
+                profile_id,
+                auth,
+            )
 
-            for attempt in range(2):
-                try:
-                    profiles = self.session.http.get(
-                        self._USER_PROFILE_URL,
-                        allow_redirects=False,
-                        schema=self._PROFILES_SCHEMA,
-                    )
-                except PluginError as error:
-                    if self._http_status(error) != 401:
-                        raise
+        lock = self._PLAYBACK_LOCK_SCHEMA.validate(data)
 
-                    if attempt or fresh:
-                        self._clear_authentication()
-                        raise
+        with self._maintain_playback_lock(
+                lock,
+                auth,
+                profile_id,
+        ) as failed:
+            if not data.get("PlaybackDetails"):
+                raise PluginError(
+                    "Kayo Sports playback did not return any available sources"
+                )
 
-                    if auth["refreshable"] and not refreshed:
-                        auth = self._refresh_authentication(auth)
-                    else:
-                        self._clear_authentication()
-                        auth = None
+            playback = self._PLAYBACK_SCHEMA.validate(data)
+            self.title = playback["Asset"]["Title"]
 
-                    if auth is None:
-                        auth = self._sign_in(username, password)
-                        fresh = True
-                else:
-                    break
+            # Existing CDN selection and stream resolution.
+            details, protected = self._select_cdn(
+                playback["PlaybackDetails"],
+            )
+            streams = self._get_dash_streams(
+                details,
+                auth["claims"]["user"],
+                protected=protected,
+            )
 
-            profile_id = self._select_profile(profiles)
+            if failed.is_set():
+                raise PluginError("Playback lock refresh failed")
 
-            if fresh or auth["claims"].get("profileId") != profile_id:
-                log.debug("Selecting Kayo Sports profile")
-                response = self.session.http.post(
-                    self._SWITCH_PROFILE_URL,
-                    headers={"X-Session-Id": str(uuid.uuid4())},
-                    json={
-                        "brand": self._BRAND,
-                        "profileId": profile_id,
+            yield streams, failed
+
+    def _get_playback(
+            self,
+            asset_id: str,
+            profile_id: str,
+            auth: dict,
+    ) -> dict:
+        log.debug("Requesting playback for asset: %s", asset_id)
+
+        session_id = (
+            f"{int(time() * 1000)}-"
+            f"{profile_id}-"
+            f"{asset_id}-"
+            f"{uuid.uuid4().hex[:6].upper()}"
+        )
+
+        return self.session.http.post(
+            self._PLAYBACK_URL,
+            params={
+                **self._PLAYER_PARAMS,
+                "Capabilities": self._get_capabilities(),
+                "AssetId": asset_id,
+                "SessionId": session_id,
+            },
+            headers={
+                **self._auth_headers(auth),
+                "X-Dazn-Device": self._get_device_id(),
+                "X-Correlation-Id": str(uuid.uuid4()),
+            },
+            json={},
+            allow_redirects=False,
+            schema=self._PLAYBACK_RESPONSE_SCHEMA,
+        )
+
+    def _select_cdn(self, playback_details: list[dict]) -> tuple[dict, bool]:
+        for details in playback_details:
+            token = details.get("CdnToken") or {}
+            params = {token["Name"]: token["Value"]} if token.get("Name") else {}
+
+            log.debug("Checking CDN: %s", details["CdnName"])
+
+            try:
+                manifest = self.session.http.get(
+                    details["ManifestUrl"],
+                    params=params,
+                    headers={
+                        "Authorization": None,
+                        "X-DaznId": None,
                     },
-                    allow_redirects=False,
-                    schema=self._AUTH_SCHEMA,
+                    timeout=10,
+                    schema=self._MANIFEST_SCHEMA,
                 )
+            except PluginError as err:
+                log.debug(
+                    "CDN %s failed (HTTP status: %s)",
+                    details["CdnName"],
+                    self._http_status(err),
+                )
+                continue
 
-                if response[0][1].get("profileId", profile_id) != profile_id:
-                    raise PluginError(
-                        "Kayo Sports profile token did not match the selected profile.",
+            if manifest["protected"] and not details.get("LaUrl"):
+                log.debug("Skipping CDN %s: protected manifest has no license URL", details["CdnName"])
+                continue
+
+            log.debug("Selected CDN: %s", details["CdnName"])
+            log.debug("Manifest type: %s", manifest["type"])
+            log.debug("DRM protected: %s", manifest["protected"])
+
+            return details, manifest["protected"]
+
+        raise PluginError("No available CDN returned a valid DASH manifest.")
+
+    def _refresh_playback_lock(
+            self,
+            lock_id: str,
+            headers: dict[str, str],
+    ) -> str:
+        log.debug("Refreshing playback lock")
+
+        return self.session.http.put(
+            f"{self._LOCK_URL}refresh/{lock_id}",
+            headers=headers,
+            allow_redirects=False,
+            schema=self._PLAYBACK_LOCK_REFRESH_SCHEMA,
+        )
+
+    @contextmanager
+    def _maintain_playback_lock(
+            self,
+            lock: dict | None,
+            auth: dict,
+            profile_id: str,
+    ):
+        failed = Event()
+
+        if not lock:
+            yield failed
+            return
+
+        lock_id = lock["LockId"]
+        stop = Event()
+        worker = None
+
+        def refresh():
+            nonlocal auth, lock_id
+
+            while not stop.wait(refresh_interval):
+                try:
+                    renewed = self._renew_authentication(
+                        auth,
+                        profile_id=profile_id,
                     )
 
-                auth = self._save_authentication(
-                    response,
-                    auth["account"],
-                    auth["device_id"],
-                    previous=auth,
+                    if renewed is None:
+                        raise PluginError(
+                            "Authentication could not be renewed"
+                        )
+
+                    auth = renewed
+                    lock_id = self._refresh_playback_lock(
+                        lock_id,
+                        self._auth_headers(auth),
+                    )
+
+                except PluginError:
+                    log.warning("Playback lock refresh failed")
+                    failed.set()
+                    return
+
+        try:
+            interval = self._PLAYBACK_LOCK_INTERVAL_SCHEMA.validate(
+                lock.get("UpdateLockIntervalSeconds"),
+            )
+            refresh_interval = max(1, interval - 15)
+
+            worker = Thread(
+                target=refresh,
+                name="KayoSportsPlaybackLock",
+                daemon=True,
+            )
+            worker.start()
+
+            yield failed
+
+        finally:
+            stop.set()
+
+            if worker is not None and worker.is_alive():
+                worker.join()
+
+            self._release_playback_lock(
+                lock_id,
+                self._auth_headers(auth),
+            )
+
+    def _release_playback_lock(
+            self,
+            lock_id: str,
+            headers: dict[str, str],
+    ) -> None:
+        log.debug("Releasing playback lock")
+
+        try:
+            self.session.http.delete(
+                self._LOCK_URL + lock_id,
+                headers=headers,
+                allow_redirects=False,
+            )
+        except PluginError as err:
+            if self._http_status(err) != 404:
+                log.warning(
+                    "Failed to release playback lock (HTTP status: %s)",
+                    self._http_status(err),
                 )
 
-            return auth["token"], auth["claims"]["user"], profile_id
-        finally:
-            for name, value in previous_headers.items():
-                if value is None:
-                    headers.pop(name, None)
-                else:
-                    headers[name] = value
+    def _get_dash_streams(self, details: dict, dazn_id: str, *, protected: bool) -> dict:
+        token = details.get("CdnToken") or {}
+        token_name = token.get("Name")
+        params = {token_name: token["Value"]} if token_name else {}
+        url = self._uncap_manifest(details["ManifestUrl"])
+
+        if protected:
+            if not details.get("LaUrl"):
+                raise PluginError("Kayo Sports DRM playback response did not include a license URL")
+
+            if token_name:
+                url = self._without_query_param(url, token_name)
+
+            options = {
+                "license-url": details["LaUrl"],
+                "license-header": self._license_headers(dazn_id),
+                "license-header-resolver": self._resolve_license_headers,
+            }
+            if device := self.get_option("widevine-device"):
+                options["device"] = device
+
+            stream_url = f"widevine://{url}"
+            if params:
+                stream_url += f" params={params!r}"
+
+            log.debug("Delegating playback to Widevine plugin")
+            return self.session.streams(
+                stream_url,
+                options=Options(options),
+            )
+
+        if token_name:
+            url = self._without_query_param(url, token_name)
+
+        streams = DASHStream.parse_manifest(
+            self.session,
+            url,
+            params=params,
+            headers={
+                "Authorization": None,
+                "X-DaznId": None,
+            },
+        )
+
+        if token_name and streams:
+            mpd = next(iter(streams.values())).mpd
+            if mpd.url:
+                mpd.url = self._without_query_param(mpd.url, token_name)
+
+        return streams
 
     def _get_streams(self):
-        token, dazn_id, profile_id = self._ensure_authenticated()
-        log.info("Kayo Sports authentication and profile selection successful")
-        return {}
+        auth, profile_id = self._ensure_authenticated()
+        dazn_id = auth["claims"]["user"]
+
+        self.id = self._resolve_asset_id(dazn_id)
+
+        with self._playback_streams(
+                self.id,
+                auth,
+                profile_id,
+        ) as (streams, _):
+            return {
+                name: KayoSportsStream(
+                    self,
+                    self.id,
+                    name,
+                    dazn_id,
+                    profile_id,
+                )
+                for name in streams
+            }
 
 
 __plugin__ = KayoSports
