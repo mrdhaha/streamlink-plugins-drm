@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from threading import Event, Lock, Thread
 from time import time
-from typing import ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urlsplit
 
 import urllib3
@@ -22,6 +22,10 @@ from streamlink.plugin import Plugin, PluginError, pluginargument, pluginmatcher
 from streamlink.plugin.api import validate
 from streamlink.stream.dash import DASHStream
 from streamlink.stream.stream import Stream, StreamIO
+
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 
 log = getLogger(__name__)
@@ -465,18 +469,22 @@ class KayoSports(Plugin):
         }
 
     @classmethod
-    def _resolve_license_headers(
+    def _transform_license_request(
         cls,
-        headers,
-        context,
-    ) -> dict[str, str]:
-        family = context.get("widevine_client_info_platform_name")
-        architecture = context.get("widevine_client_info_architecture_name")
+        request: dict[str, Any],
+        context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        headers = request.get("headers", {})
 
+        cdm = context.get("cdm", {})
+        client_info = cdm.get("client_info", {})
+
+        family = client_info.get("platform_name")
+        architecture = client_info.get("architecture_name")
         platform = cls._LICENSE_UA_FAMILIES.get(family)
 
         if platform is None:
-            return headers
+            return request
 
         platform_token, hint_platform = platform
 
@@ -489,7 +497,7 @@ class KayoSports(Plugin):
             headers.update(cls._LICENSE_CLIENT_HINTS)
             headers["sec-ch-ua-platform"] = hint_platform
 
-        return headers
+        return request
 
     @staticmethod
     def _uncap_manifest(url: str, max_height: int = 32767) -> str:
@@ -815,8 +823,7 @@ class KayoSports(Plugin):
 
             if renewed is None:
                 raise PluginError(
-                    "Authentication could not be renewed. "
-                    "Sign in again using your Kayo Sports credentials."
+                    "Authentication expired. Reauthenticate with --kayosports-username and --kayosports-password."
                 ) from error
 
             auth = renewed
@@ -885,8 +892,7 @@ class KayoSports(Plugin):
 
     def _set_metadata(self, asset: dict) -> None:
         is_linear = asset.get("IsLinear", False) or any(
-            category.get("Name") == "Linear Channel"
-            for category in asset.get("Categories") or []
+            category.get("Name") == "Linear Channel" for category in asset.get("Categories") or []
         )
 
         self.title = asset["Title"]
@@ -1049,7 +1055,7 @@ class KayoSports(Plugin):
             options = {
                 "license-url": details["LaUrl"],
                 "license-header": self._license_headers(dazn_id),
-                "license-header-resolver": self._resolve_license_headers,
+                "license-request-transformer": self._transform_license_request,
             }
             if device := self.get_option("widevine-device"):
                 options["device"] = device
