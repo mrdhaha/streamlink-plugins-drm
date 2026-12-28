@@ -347,6 +347,27 @@ class KayoSports(Plugin):
         {
             "Asset": {
                 "Title": str,
+                validate.optional("IsLinear"): bool,
+                validate.optional("Competition"): validate.any(
+                    None,
+                    {
+                        validate.optional("Title"): validate.any(None, str),
+                    },
+                ),
+                validate.optional("Sport"): validate.any(
+                    None,
+                    {
+                        validate.optional("Title"): validate.any(None, str),
+                    },
+                ),
+                validate.optional("Categories"): validate.any(
+                    None,
+                    [
+                        {
+                            validate.optional("Name"): validate.any(None, str),
+                        },
+                    ],
+                ),
             },
             "PlaybackDetails": validate.all(
                 [
@@ -817,7 +838,7 @@ class KayoSports(Plugin):
                 raise PluginError("Kayo Sports playback did not return any available sources")
 
             playback = self._PLAYBACK_SCHEMA.validate(data)
-            self.title = playback["Asset"]["Title"]
+            self._set_metadata(playback["Asset"])
 
             # Existing CDN selection and stream resolution.
             details, protected = self._select_cdn(
@@ -861,6 +882,21 @@ class KayoSports(Plugin):
             allow_redirects=False,
             schema=self._PLAYBACK_RESPONSE_SCHEMA,
         )
+
+    def _set_metadata(self, asset: dict) -> None:
+        is_linear = asset.get("IsLinear", False) or any(
+            category.get("Name") == "Linear Channel"
+            for category in asset.get("Categories") or []
+        )
+
+        self.title = asset["Title"]
+
+        if is_linear:
+            self.author = self.title
+            self.category = "Live"
+        else:
+            self.author = (asset.get("Competition") or {}).get("Title")
+            self.category = (asset.get("Sport") or {}).get("Title")
 
     def _select_cdn(self, playback_details: list[dict]) -> tuple[dict, bool]:
         for details in playback_details:
