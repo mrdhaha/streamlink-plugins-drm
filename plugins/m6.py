@@ -26,6 +26,7 @@ log = getLogger(__name__)
     metavar="EMAIL",
     help="M6 account email address.",
     requires=["password"],
+    sensitive=True,
 )
 @pluginargument(
     "password",

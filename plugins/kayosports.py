@@ -183,18 +183,18 @@ class KayoSportsStream(Stream):
 @pluginargument(
     "username",
     metavar="EMAIL",
-    sensitive=True,
     help="Kayo Sports account email address.",
+    sensitive=True,
 )
 @pluginargument(
     "password",
     metavar="PASSWORD",
-    sensitive=True,
     help="Kayo Sports account password.",
+    sensitive=True,
 )
 @pluginargument(
     "profile",
-    metavar="NAME_OR_ID",
+    metavar="PROFILE",
     help="Kayo Sports profile name or ID. Defaults to the sole profile or the root profile.",
 )
 @pluginargument(

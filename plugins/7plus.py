@@ -30,6 +30,7 @@ def _has_item(items, predicate) -> bool:
     metavar="EMAIL",
     help="7plus account email address.",
     requires=["password"],
+    sensitive=True,
 )
 @pluginargument(
     "password",

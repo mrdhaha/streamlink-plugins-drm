@@ -38,6 +38,7 @@ log = getLogger(__name__)
     metavar="EMAIL",
     help="RTBF/Auvio account email address.",
     requires=["password"],
+    sensitive=True,
 )
 @pluginargument(
     "password",
