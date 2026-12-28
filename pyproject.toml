@@ -8,8 +8,10 @@ authors = [
 ]
 requires-python = ">=3.10"
 dependencies = [
-    "lxml==6.2.1",
-    "streamlink==8.6.3",
+    "lxml >=5.0.0,<8",
+    "requests >=2.30.0,<3",
+    "streamlink ==8.6.3",
+    "urllib3 >=2.0.0,<3",
 ]
 
 [dependency-groups]
