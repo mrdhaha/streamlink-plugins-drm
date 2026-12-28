@@ -137,8 +137,9 @@ class KayoSportsStream(Stream):
     def open(self):
         try:
             return self._open()
-        except PluginError as err:
-            raise StreamError(str(err)) from err
+        except PluginError as error:
+            message = self.plugin._get_http_error_message(error) or str(error)
+            raise StreamError(message) from error
 
     def _open(self):
         auth, profile_id = self.plugin._ensure_authenticated()
@@ -214,6 +215,7 @@ class KayoSports(Plugin):
     _USER_PROFILE_URL = "https://user-profile.ar.indazn.com/v4/UserProfile"
     _SWITCH_PROFILE_URL = f"{_AUTH_URL}/v1/SwitchProfile"
     _REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
+    _CONFIG_URL = "https://startup.core.indazn.com/v1/main/web"
     _EVENT_URL = "https://event.discovery.indazn.com/jp/v7/Event"
     _PLAYBACK_URL = "https://api.playback.indazn.com/v5/Playback"
     _LOCK_URL = "https://concurrency-v2.playback.indazn.com/v3/concurrency/lock/"
@@ -224,6 +226,14 @@ class KayoSports(Plugin):
         "Origin": _BASE_URL,
         "User-Agent": _USER_AGENT,
         "x-brand": _BRAND,
+    }
+    _API_ERRORS: ClassVar[dict[str, str]] = {
+        "10000": "The requested content is unavailable.",
+        "10049": "Sign-in failed. Check your username and password.",
+        "10400": "Additional authentication is required.",
+        "10401": "Additional authentication is pending.",
+        "10802": "This device is not authorized to receive a playback licence.",
+        "135888": "The request was rejected by Kayo Sports' security policy.",
     }
     _PLAYER_PARAMS: ClassVar[dict[str, str]] = {
         "AppVersion": "0.150.3",
@@ -298,7 +308,6 @@ class KayoSports(Plugin):
     )
 
     _AUTH_SCHEMA = validate.Schema(
-        validate.parse_json(),
         validate.get("AuthToken"),
         {
             "Token": _TOKEN_SCHEMA,
@@ -334,6 +343,30 @@ class KayoSports(Plugin):
         ],
     )
 
+    _REGION_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        validate.get("Region"),
+        {
+            "isAllowed": bool,
+            validate.optional("disallowedReason"): validate.any(None, str),
+        },
+    )
+
+    _API_ERROR_SCHEMA = validate.Schema(
+        validate.get("odata.error"),
+        {
+            validate.optional("code"): validate.all(
+                validate.any(int, str),
+                validate.transform(str),
+            ),
+            validate.optional("message"): validate.all(
+                {"value": str},
+                validate.get("value"),
+            ),
+            validate.optional("meta"): validate.any(None, dict),
+        },
+    )
+
     _EVENT_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
@@ -342,7 +375,7 @@ class KayoSports(Plugin):
         validate.get("AssetId"),
     )
 
-    _PLAYBACK_RESPONSE_SCHEMA = validate.Schema(
+    _JSON_SCHEMA = validate.Schema(
         validate.parse_json(),
         dict,
     )
@@ -512,6 +545,64 @@ class KayoSports(Plugin):
 
         return parsed._replace(query=urlencode(query)).geturl()
 
+    def _get_api_error_message(
+        self,
+        data: dict,
+        status: int | None = None,
+    ) -> str | None:
+        details = {}
+
+        with suppress(PluginError):
+            details = self._API_ERROR_SCHEMA.validate(data)
+
+        code = details.get("code")
+
+        if code == "10801":
+            limits = (details.get("meta") or {}).get("limits")
+
+            if isinstance(limits, dict) and (maximum := limits.get("maxDevices")):
+                return f"Maximum simultaneous stream limit reached ({maximum})."
+
+            return "Maximum simultaneous stream limit reached."
+
+        if message := self._API_ERRORS.get(code):
+            return message
+
+        if status == 403:
+            region = self._get_region()
+
+            if region is not None and not region["isAllowed"]:
+                message = "Kayo Sports is not available in your region."
+
+                if reason := region.get("disallowedReason"):
+                    message = f"{message} Reason: {reason}"
+
+                return message
+
+        if code == "132986":
+            return (
+                "Kayo Sports rejected the request due to its security policy "
+                "(132986). This may indicate a geographic restriction."
+            )
+
+        if message := details.get("message"):
+            return f"Kayo Sports API error {code}: {message}" if code else message
+
+        return None
+
+    def _get_http_error_message(self, error: PluginError) -> str | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+
+        if response is None:
+            return None
+
+        data = {}
+
+        with suppress(PluginError):
+            data = self._JSON_SCHEMA.validate(response.text)
+
+        return self._get_api_error_message(data, response.status_code)
+
     def _get_capabilities(self) -> str:
         selected = self.get_option("capabilities") or self._DEFAULT_CAPABILITIES
         if isinstance(selected, str):
@@ -544,6 +635,17 @@ class KayoSports(Plugin):
             "Authorization": f"Bearer {auth['token']}",
             "X-DaznId": auth["claims"]["user"],
         }
+
+    def _parse_authentication(self, data: dict):
+        if not data.get("AuthToken"):
+            if message := self._get_api_error_message(data):
+                raise PluginError(message)
+
+            raise PluginError(
+                f"Authentication failed: {data.get('Result') or 'No authentication token returned'}",
+            )
+
+        return self._AUTH_SCHEMA.validate(data)
 
     def _clear_authentication(self) -> None:
         self.cache.set("auth", None, expires=0)
@@ -617,8 +719,9 @@ class KayoSports(Plugin):
                 headers=self._auth_headers(auth),
                 json={"DeviceId": auth["device_id"]},
                 allow_redirects=False,
-                schema=self._AUTH_SCHEMA,
+                schema=self._JSON_SCHEMA,
             )
+            response = self._parse_authentication(response)
         except PluginError as error:
             if self._http_status(error) not in (400, 401):
                 raise
@@ -678,8 +781,9 @@ class KayoSports(Plugin):
                 "Platform": "web",
             },
             allow_redirects=False,
-            schema=self._AUTH_SCHEMA,
+            schema=self._JSON_SCHEMA,
         )
+        response = self._parse_authentication(response)
 
         return self._save_authentication(
             response,
@@ -761,8 +865,9 @@ class KayoSports(Plugin):
                     "profileId": profile_id,
                 },
                 allow_redirects=False,
-                schema=self._AUTH_SCHEMA,
+                schema=self._JSON_SCHEMA,
             )
+            response = self._parse_authentication(response)
 
             if response[0][1].get("profileId") != profile_id:
                 raise PluginError("Profile token did not match the selected profile.")
@@ -775,6 +880,26 @@ class KayoSports(Plugin):
             )
 
         return auth, profile_id
+
+    def _get_region(self) -> dict | None:
+        try:
+            return self.session.http.get(
+                self._CONFIG_URL,
+                params={
+                    "Platform": "web",
+                    "LandingPageKey": "generic",
+                    "Languages": "en-US,en",
+                    "Brand": self._BRAND,
+                },
+                allow_redirects=False,
+                schema=self._REGION_SCHEMA,
+            )
+        except PluginError as error:
+            log.debug(
+                "Unable to determine regional availability (HTTP status: %s)",
+                self._http_status(error),
+            )
+            return None
 
     def _resolve_asset_id(self, dazn_id: str) -> str:
         if asset_id := self.match.group("asset_id"):
@@ -842,7 +967,10 @@ class KayoSports(Plugin):
             profile_id,
         ) as failed:
             if not data.get("PlaybackDetails"):
-                raise PluginError("Kayo Sports playback did not return any available sources")
+                raise PluginError(
+                    self._get_api_error_message(data)
+                    or "Kayo Sports playback did not return any available sources",
+                )
 
             playback = self._PLAYBACK_SCHEMA.validate(data)
             self._set_metadata(playback["Asset"])
@@ -887,7 +1015,7 @@ class KayoSports(Plugin):
             },
             json={},
             allow_redirects=False,
-            schema=self._PLAYBACK_RESPONSE_SCHEMA,
+            schema=self._JSON_SCHEMA,
         )
 
     def _set_metadata(self, asset: dict) -> None:
@@ -1087,26 +1215,33 @@ class KayoSports(Plugin):
         return streams
 
     def _get_streams(self):
-        auth, profile_id = self._ensure_authenticated()
-        dazn_id = auth["claims"]["user"]
+        try:
+            auth, profile_id = self._ensure_authenticated()
+            dazn_id = auth["claims"]["user"]
 
-        self.id = self._resolve_asset_id(dazn_id)
+            self.id = self._resolve_asset_id(dazn_id)
 
-        with self._playback_streams(
-            self.id,
-            auth,
-            profile_id,
-        ) as (streams, _):
-            return {
-                name: KayoSportsStream(
-                    self,
-                    self.id,
-                    name,
-                    dazn_id,
-                    profile_id,
-                )
-                for name in streams
-            }
+            with self._playback_streams(
+                self.id,
+                auth,
+                profile_id,
+            ) as (streams, _):
+                return {
+                    name: KayoSportsStream(
+                        self,
+                        self.id,
+                        name,
+                        dazn_id,
+                        profile_id,
+                    )
+                    for name in streams
+                }
+
+        except PluginError as error:
+            if message := self._get_http_error_message(error):
+                raise PluginError(message) from error
+
+            raise
 
 
 __plugin__ = KayoSports
