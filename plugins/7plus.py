@@ -325,11 +325,6 @@ class SevenPlus(Plugin):
         ),
     )
 
-    @staticmethod
-    def _http_status(error: PluginError) -> int | None:
-        response = getattr(getattr(error, "err", None), "response", None)
-        return response.status_code if response is not None else None
-
     def _get_device_id(self) -> str:
         device_id = self.cache.get("device_id")
 
@@ -368,10 +363,10 @@ class SevenPlus(Plugin):
         return auth
 
     def _save_authentication(
-            self,
-            response: dict,
-            account: str,
-            postcode: str,
+        self,
+        response: dict,
+        account: str,
+        postcode: str,
     ) -> dict:
         if response["exp"] <= time():
             raise PluginError("7plus returned an expired access token")
@@ -390,58 +385,11 @@ class SevenPlus(Plugin):
 
         return auth
 
-    def _refresh_authentication(self, auth: dict) -> dict | None:
-        log.debug("Refreshing authentication")
-
-        try:
-            response = self.session.http.post(
-                self._REFRESH_URL,
-                json={
-                    "refreshToken": auth["refreshToken"],
-                    "platformId": "web",
-                    "regSource": "7plus",
-                },
-                headers=self._HEADERS,
-                allow_redirects=False,
-                schema=self._TOKEN_SCHEMA,
-            )
-        except PluginError as error:
-            if self._http_status(error) != 401:
-                raise
-
-            self._clear_authentication()
-            log.debug("7plus session could not be refreshed")
-            return None
-
-        return self._save_authentication(
-            response,
-            auth["account"],
-            auth["postcode"],
-        )
-
-    def _ensure_authenticated(self, page_url: str) -> tuple[str, str]:
-        username = (self.get_option("username") or "").strip()
-        password = self.get_option("password")
-
-        auth = self._load_authentication(username)
-
-        if auth is not None:
-            if auth["exp"] - time() <= self._REFRESH_MARGIN:
-                auth = self._refresh_authentication(auth)
-            else:
-                log.debug("Using cached authentication")
-
-        if auth is None:
-            auth = self._sign_in(page_url, username, password)
-
-        return auth["token"], auth["postcode"]
-
     @staticmethod
     def _check_auth_response(response, operation: str) -> None:
         if response["errorCode"] != 0:
             raise PluginError(
-                f"{operation} failed ({response['errorCode']}): "
-                + (response.get("errorMessage") or "unknown error"),
+                f"{operation} failed ({response['errorCode']}): " + (response.get("errorMessage") or "unknown error"),
             )
 
     def _sign_in(
@@ -544,6 +492,57 @@ class SevenPlus(Plugin):
             str(postcode),
         )
 
+    @staticmethod
+    def _http_status(error: PluginError) -> int | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+        return response.status_code if response is not None else None
+
+    def _refresh_authentication(self, auth: dict) -> dict | None:
+        log.debug("Refreshing authentication")
+
+        try:
+            response = self.session.http.post(
+                self._REFRESH_URL,
+                json={
+                    "refreshToken": auth["refreshToken"],
+                    "platformId": "web",
+                    "regSource": "7plus",
+                },
+                headers=self._HEADERS,
+                allow_redirects=False,
+                schema=self._TOKEN_SCHEMA,
+            )
+        except PluginError as error:
+            if self._http_status(error) != 401:
+                raise
+
+            self._clear_authentication()
+            log.debug("7plus session could not be refreshed")
+            return None
+
+        return self._save_authentication(
+            response,
+            auth["account"],
+            auth["postcode"],
+        )
+
+    def _ensure_authenticated(self, page_url: str) -> tuple[str, str]:
+        username = (self.get_option("username") or "").strip()
+        password = self.get_option("password")
+
+        auth = self._load_authentication(username)
+
+        if auth is not None:
+            if auth["exp"] - time() <= self._REFRESH_MARGIN:
+                auth = self._refresh_authentication(auth)
+            else:
+                log.debug("Using cached authentication")
+
+        if auth is None:
+            auth = self._sign_in(page_url, username, password)
+
+        return auth["token"], auth["postcode"]
+
     def _prepare_playback_url(self, video_url: str, postcode: str, *, is_live: bool = False) -> str:
         parsed_url = urlparse(video_url)
         query = parse_qsl(parsed_url.query, keep_blank_values=True)
@@ -569,7 +568,7 @@ class SevenPlus(Plugin):
             }.items()
             if key not in keys
         )
-        #if is_live:
+        # if is_live:
         if not is_live:
             query.extend(
                 (key, value)
@@ -617,11 +616,7 @@ class SevenPlus(Plugin):
             {},
         )
         video_metadata = metadata_item.get("videoMetadata") or {}
-        self.id = (
-                video_metadata.get("videoBref")
-                or metadata_item.get("episodePlayerId")
-                or episode_id
-        )
+        self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId") or episode_id
         self.title = (
             video_metadata.get("videoTitle")
             or metadata_item.get("title")
@@ -645,9 +640,13 @@ class SevenPlus(Plugin):
             self.category = genres[0]
 
     def _get_playback(self, playback_url: str, token: str, *, is_live: bool = False) -> dict:
-        drm_systems = [{
-            "system": "widevine",
-        }]
+        drm_systems = [
+            {
+                "system": "widevine",
+            }
+        ]
+
+        capabilities: dict[str, object]
         if is_live:
             drm_systems.append({
                 "system": "playready",
