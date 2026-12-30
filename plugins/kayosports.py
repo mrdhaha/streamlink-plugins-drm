@@ -292,13 +292,10 @@ class KayoSports(Plugin):
         {
             "user": validate.all(str, validate.regex(_UUID_REGEX, method="fullmatch"), validate.get(0)),
             "exp": int,
-            validate.optional("profileId"): validate.any(None, str),
-            validate.optional("productStatus"): validate.any(
-                None,
-                {
-                    validate.optional("KAYO"): str,
-                },
-            ),
+            validate.optional("profileId"): str,
+            validate.optional("productStatus"): {
+                validate.optional("KAYO"): str,
+            },
         },
     )
 
@@ -337,7 +334,7 @@ class KayoSports(Plugin):
         [
             {
                 "profileId": validate.all(str, lambda value: bool(value.strip())),
-                validate.optional("profileName"): validate.any(None, str),
+                validate.optional("profileName"): str,
                 validate.optional("isRootProfile"): bool,
             },
         ],
@@ -348,7 +345,7 @@ class KayoSports(Plugin):
         validate.get("Region"),
         {
             "isAllowed": bool,
-            validate.optional("disallowedReason"): validate.any(None, str),
+            validate.optional("disallowedReason"): str,
         },
     )
 
@@ -363,7 +360,7 @@ class KayoSports(Plugin):
                 {"value": str},
                 validate.get("value"),
             ),
-            validate.optional("meta"): validate.any(None, dict),
+            validate.optional("meta"): dict,
         },
     )
 
@@ -385,41 +382,29 @@ class KayoSports(Plugin):
             "Asset": {
                 "Title": str,
                 validate.optional("IsLinear"): bool,
-                validate.optional("Competition"): validate.any(
-                    None,
+                validate.optional("Competition"): {
+                    validate.optional("Title"): str,
+                },
+                validate.optional("Sport"): {
+                    validate.optional("Title"): str,
+                },
+                validate.optional("Categories"): [
                     {
-                        validate.optional("Title"): validate.any(None, str),
+                        validate.optional("Name"): str,
                     },
-                ),
-                validate.optional("Sport"): validate.any(
-                    None,
-                    {
-                        validate.optional("Title"): validate.any(None, str),
-                    },
-                ),
-                validate.optional("Categories"): validate.any(
-                    None,
-                    [
-                        {
-                            validate.optional("Name"): validate.any(None, str),
-                        },
-                    ],
-                ),
+                ],
             },
             "PlaybackDetails": validate.all(
                 [
                     {
                         "CdnName": str,
                         "ManifestUrl": validate.url(),
-                        validate.optional("LaUrl"): validate.any(None, validate.url()),
-                        validate.optional("Resolution"): validate.any(None, str, int),
-                        validate.optional("CdnToken"): validate.any(
-                            None,
-                            {
-                                "Name": str,
-                                "Value": str,
-                            },
-                        ),
+                        validate.optional("LaUrl"): validate.url(),
+                        validate.optional("Resolution"): validate.any(str, int),
+                        validate.optional("CdnToken"): {
+                            "Name": str,
+                            "Value": str,
+                        },
                     },
                 ],
                 validate.length(1),
@@ -429,16 +414,13 @@ class KayoSports(Plugin):
 
     _PLAYBACK_LOCK_SCHEMA = validate.Schema(
         {
-            validate.optional("PlaybackLock"): validate.any(
-                None,
-                {
-                    "LockId": validate.all(
-                        str,
-                        lambda value: bool(value.strip()),
-                    ),
-                    validate.optional("UpdateLockIntervalSeconds"): object,
-                },
-            ),
+            validate.optional("PlaybackLock"): {
+                "LockId": validate.all(
+                    str,
+                    lambda value: bool(value.strip()),
+                ),
+                validate.optional("UpdateLockIntervalSeconds"): object,
+            },
         },
         validate.transform(lambda response: response.get("PlaybackLock")),
     )

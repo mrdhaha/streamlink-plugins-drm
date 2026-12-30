@@ -74,9 +74,6 @@ class SevenPlus(Plugin):
     _CACHE_EXPIRES_AT = datetime(9999, 12, 31, tzinfo=timezone.utc)
     _REFRESH_MARGIN = 300
 
-    _NULLABLE_STR = validate.any(None, str)
-    _NULLABLE_STR_LIST = validate.any(None, [str])
-
     _PAGE_SCHEMA = validate.Schema(
         validate.parse_html(),
         validate.union({
@@ -231,11 +228,11 @@ class SevenPlus(Plugin):
         validate.get("items"),
         [
             {
-                validate.optional("title"): _NULLABLE_STR,
+                validate.optional("title"): str,
                 validate.optional("analytics"): validate.any(
                     None,
                     {
-                        validate.optional("channelName"): _NULLABLE_STR,
+                        validate.optional("channelName"): str,
                     },
                 ),
             },
@@ -252,28 +249,22 @@ class SevenPlus(Plugin):
     )
 
     _VOD_COMPONENT_SCHEMA: ClassVar[dict] = {
-        validate.optional("title"): _NULLABLE_STR,
+        validate.optional("title"): str,
         "items": [
             {
-                validate.optional("title"): _NULLABLE_STR,
-                validate.optional("subtitle"): _NULLABLE_STR,
-                validate.optional("episodePlayerId"): _NULLABLE_STR,
-                validate.optional("videoMetadata"): validate.any(
-                    None,
-                    {
-                        validate.optional("videoBref"): _NULLABLE_STR,
-                        validate.optional("showTitle"): _NULLABLE_STR,
-                        validate.optional("videoTitle"): _NULLABLE_STR,
-                        validate.optional("genres"): _NULLABLE_STR_LIST,
-                    },
-                ),
-                validate.optional("analytics"): validate.any(
-                    None,
-                    {
-                        validate.optional("seriesTitle"): _NULLABLE_STR,
-                    },
-                ),
-                validate.optional("genre"): _NULLABLE_STR_LIST,
+                validate.optional("title"): str,
+                validate.optional("subtitle"): str,
+                validate.optional("episodePlayerId"): str,
+                validate.optional("videoMetadata"): {
+                    validate.optional("videoBref"): str,
+                    validate.optional("showTitle"): str,
+                    validate.optional("videoTitle"): str,
+                    validate.optional("genres"): [str],
+                },
+                validate.optional("analytics"): {
+                    validate.optional("seriesTitle"): str,
+                },
+                validate.optional("genre"): [str],
             },
         ],
     }
@@ -409,9 +400,6 @@ class SevenPlus(Plugin):
             params={
                 "apiKey": self._API_KEY,
                 "pageURL": page_url,
-                # "sdk": "js_latest",
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._BOOTSTRAP_SCHEMA,
@@ -424,17 +412,9 @@ class SevenPlus(Plugin):
             data={
                 "loginID": username,
                 "password": password,
-                # "sessionExpiration": "7776000",
                 "targetEnv": "jssdk",
-                # "include": "profile,data",
-                # "includeUserInfo": "true",
-                # "lang": "en",
                 "APIKey": self._API_KEY,
-                # "sdk": "js_latest",
-                # "authMode": "cookie",
                 "pageURL": page_url,
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._LOGIN_SCHEMA,
@@ -456,12 +436,8 @@ class SevenPlus(Plugin):
             self._JWT_URL,
             data={
                 "APIKey": self._API_KEY,
-                # "sdk": "js_latest",
                 "login_token": login_token,
-                # "authMode": "cookie",
                 "pageURL": page_url,
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._JWT_SCHEMA,
@@ -725,7 +701,6 @@ class SevenPlus(Plugin):
 
             license_headers = {
                 **self._HEADERS,
-                # "Content-Type": "application/octet-stream",
             }
             if is_live:
                 authorization = key_systems.get("authorization")
@@ -806,11 +781,8 @@ class SevenPlus(Plugin):
 
         component_params = dict(parse_qsl(open_graph_url.query, keep_blank_values=True))
         component_params.update({
-            # "platform-id": "Web",
             "market-id": market_id,
             "platform-version": platform_version,
-            # "api-version": "4.11",
-            # "signedup": "true",
         })
         if channel_id is not None:
             component_params["channel-id"] = channel_id

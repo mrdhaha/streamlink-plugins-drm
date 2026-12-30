@@ -168,13 +168,11 @@ class M6(Plugin):
     _METADATA_SCHEMA = validate.Schema(
         {
             validate.optional("seo"): {
-                validate.optional("title"): validate.any(None, str),
-                validate.optional("serviceName"): validate.any(None, str),
-                validate.optional("video"): validate.none_or_all(
-                    {
-                        validate.optional("programType"): validate.any(None, str),
+                validate.optional("title"): str,
+                validate.optional("serviceName"): str,
+                validate.optional("video"): {
+                        validate.optional("programType"): str,
                     },
-                ),
                 validate.optional("structuredData"): {
                     validate.optional("content"): {
                         validate.optional("name"): str,
