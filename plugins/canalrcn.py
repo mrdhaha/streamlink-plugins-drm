@@ -42,9 +42,7 @@ class CanalRCN(Plugin):
         ),
         {
             "client_key": str,
-            "unity_api": validate.url(
-                hostname="unity.tbxapis.com",
-            ),
+            "unity_api": validate.url(),
         },
         validate.union_get(
             "client_key",
@@ -82,15 +80,10 @@ class CanalRCN(Plugin):
         ),
         validate.get(0),
         {
-            "url": validate.url(
-                hostname=validate.endswith(".cdn.broadpeak.io"),
-                path=validate.endswith(".mpd"),
-            ),
+            "url": validate.url(),
             "drm": {
                 "widevine": {
-                    "licenseAcquisitionUrl": validate.url(
-                        hostname="cpix.tbxdrm.com",
-                    ),
+                    "licenseAcquisitionUrl": validate.url(),
                 },
             },
         },
