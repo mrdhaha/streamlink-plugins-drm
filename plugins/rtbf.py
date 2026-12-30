@@ -177,10 +177,10 @@ class RTBF(Plugin):
         return auth
 
     def _save_authentication(
-            self,
-            auth: dict,
-            token: str,
-            expiration: str | None,
+        self,
+        auth: dict,
+        token: str,
+        expiration: str | None,
     ) -> str:
         try:
             expiration = re.sub(
@@ -188,10 +188,10 @@ class RTBF(Plugin):
                 r"\1",
                 expiration or "",
             )
-            expires_at = datetime.strptime(
-                expiration,
-                "%Y-%m-%dT%H:%M:%S.%f%z" if "." in expiration else "%Y-%m-%dT%H:%M:%S%z",
-            )
+            if "." in expiration:
+                expires_at = datetime.strptime(expiration, "%Y-%m-%dT%H:%M:%S.%f%z")
+            else:
+                expires_at = datetime.strptime(expiration, "%Y-%m-%dT%H:%M:%S%z")
         except ValueError:
             log.debug("Session token expiry unavailable; not caching authentication")
             return token
@@ -238,7 +238,7 @@ class RTBF(Plugin):
 
     def _sign_in(self, username: str, password: str | None) -> dict:
         if not username or not password:
-            raise PluginError("RTBF requires an account. Supply --rtbf-username and --rtbf-password.",)
+            raise PluginError("RTBF requires an account. Supply --rtbf-username and --rtbf-password.")
 
         self._bootstrap()
 
