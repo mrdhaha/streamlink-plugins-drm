@@ -218,7 +218,7 @@ class ZTNR:
     help="Allow known non-conformant RTVE DASH manifests.",
 )
 @pluginargument(
-    "widevine-device",
+    "widevine-cdm-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class RTVE(Plugin):
@@ -421,8 +421,8 @@ class RTVE(Plugin):
             "license-url": license_url,
         }
 
-        if device := self.get_option("widevine-device"):
-            options["device"] = device
+        if device := self.get_option("widevine-cdm-device"):
+            options["cdm-device"] = device
 
         log.debug("Delegating playback to Widevine plugin")
 

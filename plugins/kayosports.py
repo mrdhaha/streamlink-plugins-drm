@@ -205,7 +205,7 @@ class KayoSportsStream(Stream):
     help="Optional playback capabilities (mta is always enabled; defaults match Kodi's H265, AC3, and EC3 settings).",
 )
 @pluginargument(
-    "widevine-device",
+    "widevine-cdm-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class KayoSports(Plugin):
@@ -1114,8 +1114,8 @@ class KayoSports(Plugin):
                 "license-header": self._license_headers(dazn_id),
                 "license-request-transformer": self._transform_license_request,
             }
-            if device := self.get_option("widevine-device"):
-                options["device"] = device
+            if device := self.get_option("widevine-cdm-device"):
+                options["cdm-device"] = device
 
             stream_url = f"widevine://{url}"
             if params:

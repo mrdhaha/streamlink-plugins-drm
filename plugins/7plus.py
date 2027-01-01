@@ -49,7 +49,7 @@ def _has_item(items, predicate) -> bool:
     help="Choose which regional stream to receive using a postcode (e.g. 2000 for Sydney or 3000 for Melbourne).",
 )
 @pluginargument(
-    "widevine-device",
+    "widevine-cdm-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class SevenPlus(Plugin):
@@ -718,8 +718,8 @@ class SevenPlus(Plugin):
                 "license-header": license_headers,
             }
 
-            if device := self.get_option("widevine-device"):
-                license_options["device"] = device
+            if device := self.get_option("widevine-cdm-device"):
+                license_options["cdm-device"] = device
 
             log.debug("Delegating playback to Widevine plugin")
             stream_options = Options(license_options)
