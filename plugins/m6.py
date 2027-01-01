@@ -149,9 +149,9 @@ class M6(Plugin):
         validate.get(0),
         validate.get(("content", "items", 0, "itemContent")),
         {
-            "video": {
+            validate.optional("video"): validate.none_or_all({
                 "assets": [dict],
-            },
+            }),
             validate.optional("action"): validate.none_or_all(
                 {
                     "target": {
@@ -170,9 +170,9 @@ class M6(Plugin):
             validate.optional("seo"): {
                 validate.optional("title"): str,
                 validate.optional("serviceName"): str,
-                validate.optional("video"): {
-                        validate.optional("programType"): str,
-                    },
+                validate.optional("video"): validate.none_or_all({
+                    validate.optional("programType"): str,
+                }),
                 validate.optional("structuredData"): {
                     validate.optional("content"): {
                         validate.optional("name"): str,
@@ -537,7 +537,7 @@ class M6(Plugin):
         player = self._PLAYER_SCHEMA.validate(data)
         target = (player.get("action") or {}).get("target", {})
 
-        assets = player["video"]["assets"]
+        assets = (player.get("video") or {}).get("assets", [])
 
         asset = self._select_asset(
             assets,
@@ -558,7 +558,7 @@ class M6(Plugin):
 
         manifest = asset["path"]
 
-        drm_type = asset.get("drm", {}).get("type")
+        drm_type = (asset.get("drm") or {}).get("type")
 
         if drm_type and drm_type != "none":
             token = self._get_upfront_token(token_url, jwt)
