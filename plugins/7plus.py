@@ -115,6 +115,7 @@ class SevenPlus(Plugin):
     _AUTH_RESPONSE_FIELDS: ClassVar[dict] = {
         "errorCode": int,
         validate.optional("errorMessage"): str,
+        validate.optional("errorDetails"): str,
     }
 
     _BOOTSTRAP_SCHEMA = validate.Schema(
@@ -127,7 +128,7 @@ class SevenPlus(Plugin):
         {
             **_AUTH_RESPONSE_FIELDS,
             validate.optional("sessionInfo"): {
-                "login_token": str,
+                validate.optional("login_token"): str,
             },
             validate.optional("profile"): dict,
         },
@@ -377,11 +378,11 @@ class SevenPlus(Plugin):
         return auth
 
     @staticmethod
-    def _check_auth_response(response, operation: str) -> None:
-        if response["errorCode"] != 0:
-            raise PluginError(
-                f"{operation} failed ({response['errorCode']}): " + (response.get("errorMessage") or "unknown error"),
-            )
+    def _check_auth_response(response: dict, operation: str) -> None:
+        if code := response["errorCode"]:
+            message = response.get("errorDetails") or response.get("errorMessage") or "unknown error"
+
+            raise PluginError(f"{operation} failed ({code}): {message}")
 
     def _sign_in(
         self,
