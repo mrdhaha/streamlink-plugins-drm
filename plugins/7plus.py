@@ -13,6 +13,8 @@ from streamlink.logger import getLogger
 from streamlink.options import Options
 from streamlink.plugin import Plugin, PluginError, pluginargument, pluginmatcher
 from streamlink.plugin.api import validate
+from streamlink.stream.dash import DASHStream
+from streamlink.stream.hls import HLSStream
 
 
 log = getLogger(__name__)
@@ -277,6 +279,7 @@ class SevenPlus(Plugin):
                 "sources": [
                     {
                         "src": validate.url(),
+                        validate.optional("type"): str,
                         validate.optional("key_systems"): {
                             validate.optional("com.widevine.alpha"): {
                                 "license_url": validate.url(),
@@ -723,7 +726,28 @@ class SevenPlus(Plugin):
         else:
             if not sources:
                 raise PluginError("Playback response did not include a supported source")
-            stream_url = sources[0]["src"]
+
+            source = sources[0]
+            stream_url = source["src"]
+            mime_type = (source.get("type") or "").lower()
+            path = urlparse(stream_url).path.lower()
+
+            if mime_type in ("application/vnd.apple.mpegurl", "application/x-mpegurl") or path.endswith(".m3u8"):
+                log.debug("Resolved HLS source")
+                yield from HLSStream.parse_variant_playlist(
+                    self.session,
+                    stream_url,
+                ).items()
+                return
+
+            if mime_type == "application/dash+xml" or path.endswith(".mpd"):
+                log.debug("Resolved DASH source")
+                yield from DASHStream.parse_manifest(
+                    self.session,
+                    stream_url,
+                ).items()
+                return
+
             log.debug("Resolved playback source")
 
         yield from self.session.streams(stream_url, options=stream_options).items()
