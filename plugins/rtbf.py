@@ -37,7 +37,6 @@ log = getLogger(__name__)
     "username",
     metavar="EMAIL",
     help="RTBF/Auvio account email address.",
-    requires=["password"],
     sensitive=True,
 )
 @pluginargument(
@@ -208,7 +207,7 @@ class RTBF(Plugin):
                 "token": token,
                 "exp": expires,
             },
-            expires_at=expires_at,
+            expires_at=self._CACHE_EXPIRES_AT,
         )
 
         return token
@@ -434,17 +433,35 @@ class RTBF(Plugin):
             if not fmt.get("format"):
                 continue
 
+            url = fmt.get("mediaLocator")
+            if not isinstance(url, str) or not url:
+                continue
+
             drm = fmt.get("drm") or {}
 
             if not drm:
-                return fmt, None
+                if (
+                    urlparse(url)
+                    .path.lower()
+                    .endswith((
+                        ".m3u8",
+                        ".mpd",
+                        ".mp3",
+                    ))
+                ):
+                    return fmt, None
+
+                continue
+
+            if not isinstance(drm, dict):
+                continue
 
             for key, value in drm.items():
-                if "widevine" not in key.lower():
+                if "widevine" not in key.lower() or not isinstance(value, dict):
                     continue
 
                 license_url = value.get("licenseServerUrl")
-                if license_url:
+                if isinstance(license_url, str) and license_url:
                     return fmt, license_url
 
         return None, None
@@ -494,7 +511,7 @@ class RTBF(Plugin):
                 options=Options(options),
             ).items()
         else:
-            path = urlparse(url).path
+            path = urlparse(url).path.lower()
 
             if path.endswith(".m3u8"):
                 log.debug("Resolved HLS stream")
