@@ -38,7 +38,7 @@ log = getLogger(__name__)
     sensitive=True,
 )
 @pluginargument(
-    "widevine-device",
+    "widevine-cdm-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class M6(Plugin):
@@ -573,8 +573,8 @@ class M6(Plugin):
                 "license-path": ["license"],
             }
 
-            if device := self.get_option("widevine-device"):
-                options["device"] = device
+            if device := self.get_option("widevine-cdm-device"):
+                options["cdm-device"] = device
 
             yield from self.session.streams(
                 f"widevine://{manifest}",

@@ -15,7 +15,7 @@ log = getLogger(__name__)
 
 @pluginmatcher(re.compile(r"https?://(?:www\.)?canalrcn\.com/[^/]+/player/(?P<id>[^/?#]+)"))
 @pluginargument(
-    "widevine-device",
+    "widevine-cdm-device",
     help="Path to the Widevine device (.wvd) file.",
 )
 class CanalRCN(Plugin):
@@ -158,8 +158,8 @@ class CanalRCN(Plugin):
         options = {
             "license-url": license_url,
         }
-        if device := self.get_option("widevine-device"):
-            options["device"] = device
+        if device := self.get_option("widevine-cdm-device"):
+            options["cdm-device"] = device
 
         return self.session.streams(
             f"widevine://{mpd_url}",
