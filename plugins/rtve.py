@@ -360,7 +360,6 @@ class RTVE(Plugin):
         try:
             DASHStream.parse_mpd(manifest, mpd_params)
         except MPDParsingError as error:
-            err_str = str(error).strip()
             if str(error).strip() != _MISSING_BANDWIDTH_ERROR:
                 raise PluginError(
                     f"DASH manifest could not be parsed: {error}",
@@ -369,8 +368,7 @@ class RTVE(Plugin):
             if not self.get_option("allow-nonconformant-mpd"):
                 raise PluginError(
                     "RTVE returned a non-conformant DASH manifest. "
-                    "Enable --rtve-allow-nonconformant-mpd to allow "
-                    "the compatibility workaround.",
+                    + "Enable --rtve-allow-nonconformant-mpd to allow the compatibility workaround.",
                 ) from error
 
             resolved_url = mpd_params.get("url")
