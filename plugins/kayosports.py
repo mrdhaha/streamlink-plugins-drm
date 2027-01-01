@@ -49,7 +49,7 @@ _SSL_CIPHERS_LIST = [
     "AES256-SHA",
 ]
 random.shuffle(_SSL_CIPHERS_LIST)
-_SSL_CIPHERS = ":".join(_SSL_CIPHERS_LIST) + "@SECLEVEL=0"
+_SSL_CIPHERS = ":".join(_SSL_CIPHERS_LIST)  # + "@SECLEVEL=0"
 
 _SSL_OPTIONS = (
     urllib3.util.ssl_.OP_NO_SSLv2
@@ -464,10 +464,11 @@ class KayoSports(Plugin):
 
     def _get_device_id(self) -> str:
         device_id = self.cache.get("device_id")
+
         if not isinstance(device_id, str) or not re.fullmatch(r"[0-9a-f]{10}", device_id):
             device_id = secrets.token_hex(5)
+            self.cache.set("device_id", device_id, expires_at=self._CACHE_EXPIRES_AT)
 
-        self.cache.set("device_id", device_id, expires_at=self._CACHE_EXPIRES_AT)
         return device_id
 
     @staticmethod
@@ -1061,9 +1062,12 @@ class KayoSports(Plugin):
                         self._auth_headers(auth),
                     )
 
-                except PluginError:
-                    log.warning("Playback lock refresh failed")
+                except Exception as error:
                     failed.set()
+                    log.warning(
+                        "Playback lock refresh failed (%s)",
+                        type(error).__name__,
+                    )
                     return
 
         try:
