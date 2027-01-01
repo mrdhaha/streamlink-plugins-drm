@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import re
 from typing import ClassVar
 
@@ -17,10 +19,11 @@ log = getLogger(__name__)
     help="Path to the Widevine device (.wvd) file.",
 )
 class CanalRCN(Plugin):
-    _BASE_URL: ClassVar[str] = "https://www.canalrcn.com"
+    _BASE_URL = "https://www.canalrcn.com"
+    _CONFIG_URL = f"{_BASE_URL}/env-config.js"
     _HEADERS: ClassVar[dict[str, str]] = {
-        "Referer": f"{_BASE_URL}/",
         "Origin": _BASE_URL,
+        "Referer": f"{_BASE_URL}/",
     }
 
     _CONFIG_SCHEMA = validate.Schema(
@@ -39,9 +42,7 @@ class CanalRCN(Plugin):
         ),
         {
             "client_key": str,
-            "unity_api": validate.url(
-                hostname="unity.tbxapis.com",
-            ),
+            "unity_api": validate.url(),
         },
         validate.union_get(
             "client_key",
@@ -56,35 +57,10 @@ class CanalRCN(Plugin):
                 "access_token": str,
             },
         },
-        validate.get("token"),
-        validate.get("access_token"),
+        validate.get(("token", "access_token")),
     )
 
-    _ENTITLEMENT_SCHEMA = validate.Schema(
-        validate.filter(
-            lambda e: e.get("contentType") == "application/dash+xml",
-        ),
-        validate.get(0),
-        {
-            "url": validate.url(
-                hostname=validate.endswith(".cdn.broadpeak.io"),
-                path=validate.endswith(".mpd"),
-            ),
-            "drm": {
-                "widevine": {
-                    "licenseAcquisitionUrl": validate.url(
-                        hostname="cpix.tbxdrm.com",
-                    ),
-                },
-            },
-        },
-        validate.union_get(
-            "url",
-            ("drm", "widevine", "licenseAcquisitionUrl"),
-        ),
-    )
-
-    _METADATA_SCHEMA = validate.Schema(
+    _PLAYBACK_SCHEMA = validate.Schema(
         validate.parse_json(),
         {
             "content": {
@@ -94,7 +70,26 @@ class CanalRCN(Plugin):
         },
         validate.union_get(
             ("content", "title"),
-            ("entitlements",),
+            "entitlements",
+        ),
+    )
+
+    _ENTITLEMENT_SCHEMA = validate.Schema(
+        validate.filter(
+            lambda e: e.get("contentType") == "application/dash+xml",
+        ),
+        validate.get(0),
+        {
+            "url": validate.url(),
+            "drm": {
+                "widevine": {
+                    "licenseAcquisitionUrl": validate.url(),
+                },
+            },
+        },
+        validate.union_get(
+            "url",
+            ("drm", "widevine", "licenseAcquisitionUrl"),
         ),
     )
 
@@ -102,41 +97,62 @@ class CanalRCN(Plugin):
         super().__init__(*args, **kwargs)
         self.session.http.headers.update(self._HEADERS)
 
-    def _get_streams(self):
-        self.id = self.match["id"]
-
+    def _get_config(self) -> tuple[str, str]:
         log.debug("Loading site configuration")
-        client_key, unity_api = self.session.http.get(
-            url_concat(self._BASE_URL, "env-config.js"),
+
+        return self.session.http.get(
+            self._CONFIG_URL,
             schema=self._CONFIG_SCHEMA,
         )
 
+    def _get_public_token(self, client_key: str, unity_api: str) -> str:
         log.debug("Requesting public API token")
-        token = self.session.http.post(
-            url_concat(unity_api, "auth", "public"),
-            json={
-                "auth": {
-                    "sub": client_key,
-                    "country": "CO",
-                    "language": "es",
-                },
+
+        payload = {
+            "auth": {
+                "sub": client_key,
+                "country": "CO",
+                "language": "es",
             },
+        }
+
+        return self.session.http.post(
+            url_concat(unity_api, "auth", "public"),
+            json=payload,
             schema=self._TOKEN_SCHEMA,
         )
 
-        log.debug("Requesting metadata for content ID: %s", self.id)
-        title, entitlements = self.session.http.get(
-            url_concat(unity_api, "contents", self.id, "url"),
+    def _get_playback(
+        self,
+        content_id: str,
+        unity_api: str,
+        token: str,
+    ) -> tuple[str, list[dict]]:
+        log.debug("Requesting metadata for content ID: %s", content_id)
+
+        return self.session.http.get(
+            url_concat(unity_api, "contents", content_id, "url"),
             headers={
                 "Authorization": f"JWT {token}",
             },
-            schema=self._METADATA_SCHEMA,
+            schema=self._PLAYBACK_SCHEMA,
         )
+
+    def _get_streams(self):
+        content_id = self.match["id"]
+        self.id = content_id
+
+        client_key, unity_api = self._get_config()
+        token = self._get_public_token(client_key, unity_api)
+
+        title, entitlements = self._get_playback(
+            content_id,
+            unity_api,
+            token,
+        )
+
         self.author = title
         mpd_url, license_url = self._ENTITLEMENT_SCHEMA.validate(entitlements)
-
-        log.debug("Resolved DASH manifest: %s", mpd_url)
-        log.debug("Resolved Widevine license URL: %s", license_url)
 
         log.debug("Delegating to Widevine plugin")
         options = {

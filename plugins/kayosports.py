@@ -49,7 +49,7 @@ _SSL_CIPHERS_LIST = [
     "AES256-SHA",
 ]
 random.shuffle(_SSL_CIPHERS_LIST)
-_SSL_CIPHERS = ":".join(_SSL_CIPHERS_LIST) + "@SECLEVEL=0"
+_SSL_CIPHERS = ":".join(_SSL_CIPHERS_LIST)  # + "@SECLEVEL=0"
 
 _SSL_OPTIONS = (
     urllib3.util.ssl_.OP_NO_SSLv2
@@ -183,18 +183,18 @@ class KayoSportsStream(Stream):
 @pluginargument(
     "username",
     metavar="EMAIL",
-    sensitive=True,
     help="Kayo Sports account email address.",
+    sensitive=True,
 )
 @pluginargument(
     "password",
     metavar="PASSWORD",
-    sensitive=True,
     help="Kayo Sports account password.",
+    sensitive=True,
 )
 @pluginargument(
     "profile",
-    metavar="NAME_OR_ID",
+    metavar="PROFILE",
     help="Kayo Sports profile name or ID. Defaults to the sole profile or the root profile.",
 )
 @pluginargument(
@@ -211,7 +211,7 @@ class KayoSportsStream(Stream):
 class KayoSports(Plugin):
     _BASE_URL = "https://kayosports.com.au"
     _AUTH_URL = "https://authentication-prod.ar.indazn.com"
-    _SIGN_IN_URL = f"{_AUTH_URL}/v5/SignIn"
+    _LOGIN_URL = f"{_AUTH_URL}/v5/SignIn"
     _USER_PROFILE_URL = "https://user-profile.ar.indazn.com/v4/UserProfile"
     _SWITCH_PROFILE_URL = f"{_AUTH_URL}/v1/SwitchProfile"
     _REFRESH_URL = "https://ott-authz-bff-prod.ar.indazn.com/v5/RefreshAccessToken"
@@ -272,7 +272,7 @@ class KayoSports(Plugin):
         "armv6l": "armv7l",
     }
 
-    _CACHE_EXPIRES_AT = datetime.max.replace(tzinfo=timezone.utc)
+    _CACHE_EXPIRES_AT = datetime(9999, 12, 31, tzinfo=timezone.utc)
     _REFRESH_MARGIN = 300
 
     _UUID_REGEX = re.compile(
@@ -292,13 +292,10 @@ class KayoSports(Plugin):
         {
             "user": validate.all(str, validate.regex(_UUID_REGEX, method="fullmatch"), validate.get(0)),
             "exp": int,
-            validate.optional("profileId"): validate.any(None, str),
-            validate.optional("productStatus"): validate.any(
-                None,
-                {
-                    validate.optional("KAYO"): str,
-                },
-            ),
+            validate.optional("profileId"): str,
+            validate.optional("productStatus"): {
+                validate.optional("KAYO"): str,
+            },
         },
     )
 
@@ -337,7 +334,7 @@ class KayoSports(Plugin):
         [
             {
                 "profileId": validate.all(str, lambda value: bool(value.strip())),
-                validate.optional("profileName"): validate.any(None, str),
+                validate.optional("profileName"): str,
                 validate.optional("isRootProfile"): bool,
             },
         ],
@@ -348,7 +345,7 @@ class KayoSports(Plugin):
         validate.get("Region"),
         {
             "isAllowed": bool,
-            validate.optional("disallowedReason"): validate.any(None, str),
+            validate.optional("disallowedReason"): str,
         },
     )
 
@@ -363,7 +360,7 @@ class KayoSports(Plugin):
                 {"value": str},
                 validate.get("value"),
             ),
-            validate.optional("meta"): validate.any(None, dict),
+            validate.optional("meta"): dict,
         },
     )
 
@@ -385,41 +382,29 @@ class KayoSports(Plugin):
             "Asset": {
                 "Title": str,
                 validate.optional("IsLinear"): bool,
-                validate.optional("Competition"): validate.any(
-                    None,
+                validate.optional("Competition"): {
+                    validate.optional("Title"): str,
+                },
+                validate.optional("Sport"): {
+                    validate.optional("Title"): str,
+                },
+                validate.optional("Categories"): [
                     {
-                        validate.optional("Title"): validate.any(None, str),
+                        validate.optional("Name"): str,
                     },
-                ),
-                validate.optional("Sport"): validate.any(
-                    None,
-                    {
-                        validate.optional("Title"): validate.any(None, str),
-                    },
-                ),
-                validate.optional("Categories"): validate.any(
-                    None,
-                    [
-                        {
-                            validate.optional("Name"): validate.any(None, str),
-                        },
-                    ],
-                ),
+                ],
             },
             "PlaybackDetails": validate.all(
                 [
                     {
                         "CdnName": str,
                         "ManifestUrl": validate.url(),
-                        validate.optional("LaUrl"): validate.any(None, validate.url()),
-                        validate.optional("Resolution"): validate.any(None, str, int),
-                        validate.optional("CdnToken"): validate.any(
-                            None,
-                            {
-                                "Name": str,
-                                "Value": str,
-                            },
-                        ),
+                        validate.optional("LaUrl"): validate.url(),
+                        validate.optional("Resolution"): validate.any(str, int),
+                        validate.optional("CdnToken"): {
+                            "Name": str,
+                            "Value": str,
+                        },
                     },
                 ],
                 validate.length(1),
@@ -429,16 +414,13 @@ class KayoSports(Plugin):
 
     _PLAYBACK_LOCK_SCHEMA = validate.Schema(
         {
-            validate.optional("PlaybackLock"): validate.any(
-                None,
-                {
-                    "LockId": validate.all(
-                        str,
-                        lambda value: bool(value.strip()),
-                    ),
-                    validate.optional("UpdateLockIntervalSeconds"): object,
-                },
-            ),
+            validate.optional("PlaybackLock"): {
+                "LockId": validate.all(
+                    str,
+                    lambda value: bool(value.strip()),
+                ),
+                validate.optional("UpdateLockIntervalSeconds"): object,
+            },
         },
         validate.transform(lambda response: response.get("PlaybackLock")),
     )
@@ -480,172 +462,18 @@ class KayoSports(Plugin):
         self.session.http.headers.update(self._HEADERS)
         self.session.http.mount("https://", KayoSportsAdapter())
 
-    @staticmethod
-    def _http_status(error: PluginError) -> int | None:
-        response = getattr(getattr(error, "err", None), "response", None)
-        return response.status_code if response is not None else None
+    def _get_device_id(self) -> str:
+        device_id = self.cache.get("device_id")
 
-    @staticmethod
-    def _without_query_param(url: str, name: str) -> str:
-        parsed = urlsplit(url)
+        if not isinstance(device_id, str) or not re.fullmatch(r"[0-9a-f]{10}", device_id):
+            device_id = secrets.token_hex(5)
+            self.cache.set("device_id", device_id, expires_at=self._CACHE_EXPIRES_AT)
 
-        query = "&".join(part for part in parsed.query.split("&") if unquote_plus(part.partition("=")[0]) != name)
-
-        return parsed._replace(query=query).geturl()
-
-    @classmethod
-    def _license_headers(cls, dazn_id: str) -> dict[str, str]:
-        return {
-            "User-Agent": cls._USER_AGENT,
-            "X-BRAND": cls._BRAND.upper(),
-            "X-DAZNID": dazn_id,
-        }
-
-    @classmethod
-    def _transform_license_request(
-        cls,
-        request: dict[str, Any],
-        context: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        headers = request.get("headers", {})
-
-        cdm = context.get("cdm", {})
-        client_info = cdm.get("client_info", {})
-
-        family = client_info.get("platform_name")
-        architecture = client_info.get("architecture_name")
-        platform = cls._LICENSE_UA_FAMILIES.get(family)
-
-        if platform is None:
-            return request
-
-        platform_token, hint_platform = platform
-
-        headers["User-Agent"] = cls._LICENSE_USER_AGENT.format(
-            platform=platform_token.format(
-                arch=cls._LICENSE_UA_ARCHS.get(architecture, "x86_64"),
-            ),
-        )
-        if hint_platform:
-            headers.update(cls._LICENSE_CLIENT_HINTS)
-            headers["sec-ch-ua-platform"] = hint_platform
-
-        return request
-
-    @staticmethod
-    def _uncap_manifest(url: str, max_height: int = 32767) -> str:
-        parsed = urlsplit(url)
-        query = [
-            (
-                key,
-                re.sub(r"(video_height:\d+)-\d+", rf"\g<1>-{max_height}", value) if key == "aws.manifestfilter" else value,
-            )
-            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-        ]
-
-        return parsed._replace(query=urlencode(query)).geturl()
-
-    def _get_api_error_message(
-        self,
-        data: dict,
-        status: int | None = None,
-    ) -> str | None:
-        details = {}
-
-        with suppress(PluginError):
-            details = self._API_ERROR_SCHEMA.validate(data)
-
-        code = details.get("code")
-
-        if code == "10801":
-            limits = (details.get("meta") or {}).get("limits")
-
-            if isinstance(limits, dict) and (maximum := limits.get("maxDevices")):
-                return f"Maximum simultaneous stream limit reached ({maximum})."
-
-            return "Maximum simultaneous stream limit reached."
-
-        if message := self._API_ERRORS.get(code):
-            return message
-
-        if status == 403:
-            region = self._get_region()
-
-            if region is not None and not region["isAllowed"]:
-                message = "Kayo Sports is not available in your region."
-
-                if reason := region.get("disallowedReason"):
-                    message = f"{message} Reason: {reason}"
-
-                return message
-
-        if code == "132986":
-            return (
-                "Kayo Sports rejected the request due to its security policy "
-                "(132986). This may indicate a geographic restriction."
-            )
-
-        if message := details.get("message"):
-            return f"Kayo Sports API error {code}: {message}" if code else message
-
-        return None
-
-    def _get_http_error_message(self, error: PluginError) -> str | None:
-        response = getattr(getattr(error, "err", None), "response", None)
-
-        if response is None:
-            return None
-
-        data = {}
-
-        with suppress(PluginError):
-            data = self._JSON_SCHEMA.validate(response.text)
-
-        return self._get_api_error_message(data, response.status_code)
-
-    def _get_capabilities(self) -> str:
-        selected = self.get_option("capabilities") or self._DEFAULT_CAPABILITIES
-        if isinstance(selected, str):
-            selected = [selected]
-
-        capabilities = [capability.strip().lower() for capability in selected if capability.strip()]
-        unsupported = set(capabilities) - self._SUPPORTED_CAPABILITIES
-        if unsupported:
-            raise PluginError(
-                f"Unsupported Kayo playback capabilities: {', '.join(sorted(unsupported))}",
-            )
-
-        return ",".join(dict.fromkeys(("mta", *capabilities)))
+        return device_id
 
     @staticmethod
     def _account_key(username: str) -> str:
         return sha256(username.strip().casefold().encode()).hexdigest()
-
-    def _get_device_id(self) -> str:
-        device_id = self.cache.get("device_id")
-        if not isinstance(device_id, str) or not re.fullmatch(r"[0-9a-f]{10}", device_id):
-            device_id = secrets.token_hex(5)
-
-        self.cache.set("device_id", device_id, expires_at=self._CACHE_EXPIRES_AT)
-        return device_id
-
-    @staticmethod
-    def _auth_headers(auth: dict) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {auth['token']}",
-            "X-DaznId": auth["claims"]["user"],
-        }
-
-    def _parse_authentication(self, data: dict):
-        if not data.get("AuthToken"):
-            if message := self._get_api_error_message(data):
-                raise PluginError(message)
-
-            raise PluginError(
-                f"Authentication failed: {data.get('Result') or 'No authentication token returned'}",
-            )
-
-        return self._AUTH_SCHEMA.validate(data)
 
     def _clear_authentication(self) -> None:
         self.cache.set("auth", None, expires=0)
@@ -671,6 +499,95 @@ class KayoSports(Plugin):
         })
 
         return auth
+
+    def _get_region(self) -> dict | None:
+        try:
+            return self.session.http.get(
+                self._CONFIG_URL,
+                params={
+                    "Platform": "web",
+                    "LandingPageKey": "generic",
+                    "Languages": "en-US,en",
+                    "Brand": self._BRAND,
+                },
+                allow_redirects=False,
+                schema=self._REGION_SCHEMA,
+            )
+        except PluginError as error:
+            log.debug(
+                "Unable to determine regional availability (HTTP status: %s)",
+                self._http_status(error),
+            )
+            return None
+
+    def _get_api_error_message(
+        self,
+        data: dict,
+        status: int | None = None,
+    ) -> str | None:
+        details = {}
+
+        with suppress(PluginError):
+            details = self._API_ERROR_SCHEMA.validate(data)
+
+        code = details.get("code")
+
+        if code == "10801":
+            limits = (details.get("meta") or {}).get("limits")
+
+            if isinstance(limits, dict) and (maximum := limits.get("maxDevices")):
+                return f"Maximum simultaneous stream limit reached ({maximum})."
+
+            return "Maximum simultaneous stream limit reached."
+
+        if isinstance(code, str) and (message := self._API_ERRORS.get(code)):
+            return message
+
+        if status == 403:
+            region = self._get_region()
+
+            if region is not None and not region["isAllowed"]:
+                message = "Kayo Sports is not available in your region."
+
+                if reason := region.get("disallowedReason"):
+                    message = f"{message} Reason: {reason}"
+
+                return message
+
+        if code == "132986":
+            return (
+                "Kayo Sports rejected the request due to its security policy (132986). "
+                + "This may indicate a geographic restriction."
+            )
+
+        if message := details.get("message"):
+            return f"Kayo Sports API error {code}: {message}" if code else message
+
+        return None
+
+    def _get_http_error_message(self, error: PluginError) -> str | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+
+        if response is None:
+            return None
+
+        data = {}
+
+        with suppress(PluginError):
+            data = self._JSON_SCHEMA.validate(response.text)
+
+        return self._get_api_error_message(data, response.status_code)
+
+    def _parse_authentication(self, data: dict):
+        if not data.get("AuthToken"):
+            if message := self._get_api_error_message(data):
+                raise PluginError(message)
+
+            raise PluginError(
+                f"Authentication failed: {data.get('Result') or 'No authentication token returned'}",
+            )
+
+        return self._AUTH_SCHEMA.validate(data)
 
     def _save_authentication(
         self,
@@ -704,6 +621,48 @@ class KayoSports(Plugin):
         self.cache.set("auth", record, expires_at=self._CACHE_EXPIRES_AT)
 
         return {**record, "claims": claims}
+
+    def _sign_in(self, username: str, password: str | None) -> dict:
+        if not username or not password:
+            raise PluginError(
+                "No usable Kayo Sports session. Supply --kayosports-username and --kayosports-password.",
+            )
+
+        device_id = self._get_device_id()
+
+        log.debug("Signing in to Kayo Sports")
+        response = self.session.http.post(
+            self._LOGIN_URL,
+            headers={"brand": self._BRAND.upper()},
+            json={
+                "Brand": self._BRAND.upper(),
+                "DeviceId": device_id,
+                "Email": username,
+                "Password": password,
+                "Platform": "web",
+            },
+            allow_redirects=False,
+            schema=self._JSON_SCHEMA,
+        )
+        response = self._parse_authentication(response)
+
+        return self._save_authentication(
+            response,
+            self._account_key(username),
+            device_id,
+        )
+
+    @staticmethod
+    def _http_status(error: PluginError) -> int | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+        return response.status_code if response is not None else None
+
+    @staticmethod
+    def _auth_headers(auth: dict) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {auth['token']}",
+            "X-DaznId": auth["claims"]["user"],
+        }
 
     def _refresh_authentication(
         self,
@@ -740,6 +699,22 @@ class KayoSports(Plugin):
             previous=auth,
         )
 
+    def _select_profile(self, profiles: list[dict]) -> str:
+        if not profiles:
+            raise PluginError("No profiles were available on the account.")
+
+        if requested := self.get_option("profile"):
+            matches = [p for p in profiles if p["profileId"] == requested] or [
+                p for p in profiles if (p.get("profileName") or "").casefold() == requested.casefold()
+            ]
+        else:
+            matches = profiles if len(profiles) == 1 else [p for p in profiles if p.get("isRootProfile")]
+
+        if len(matches) != 1:
+            raise PluginError("Profile not found or ambiguous. Specify a unique --kayosports-profile.")
+
+        return matches[0]["profileId"]
+
     def _renew_authentication(
         self,
         auth: dict,
@@ -761,66 +736,26 @@ class KayoSports(Plugin):
 
         return auth
 
-    def _sign_in(self, username: str, password: str | None) -> dict:
-        if not username or not password:
-            raise PluginError(
-                "No usable Kayo Sports session. Supply --kayosports-username and --kayosports-password.",
-            )
-
-        device_id = self._get_device_id()
-
-        log.debug("Signing in to Kayo Sports")
-        response = self.session.http.post(
-            self._SIGN_IN_URL,
-            headers={"brand": self._BRAND.upper()},
-            json={
-                "Brand": self._BRAND.upper(),
-                "DeviceId": device_id,
-                "Email": username,
-                "Password": password,
-                "Platform": "web",
-            },
-            allow_redirects=False,
-            schema=self._JSON_SCHEMA,
-        )
-        response = self._parse_authentication(response)
-
-        return self._save_authentication(
-            response,
-            self._account_key(username),
-            device_id,
-        )
-
-    def _select_profile(self, profiles: list[dict]) -> str:
-        if not profiles:
-            raise PluginError("No profiles were available on the account.")
-
-        if requested := self.get_option("profile"):
-            matches = [p for p in profiles if p["profileId"] == requested] or [
-                p for p in profiles if (p.get("profileName") or "").casefold() == requested.casefold()
-            ]
-        else:
-            matches = profiles if len(profiles) == 1 else [p for p in profiles if p.get("isRootProfile")]
-
-        if len(matches) != 1:
-            raise PluginError("Profile not found or ambiguous. Specify a unique --kayosports-profile.")
-
-        return matches[0]["profileId"]
-
     def _ensure_authenticated(self) -> tuple[dict, str]:
         username = (self.get_option("username") or "").strip()
         password = self.get_option("password")
 
         cached = self._load_authentication(username)
-        auth = self._renew_authentication(cached) if cached else None
+        candidate: dict | None = self._renew_authentication(cached) if cached is not None else None
 
-        refreshed = auth is not None and auth is not cached
-        fresh = auth is None
+        refreshed = False
+        auth: dict
 
-        if auth is None:
+        if candidate is not None:
+            auth = candidate
+            fresh = False
+            refreshed = auth is not cached
+
+            if not refreshed:
+                log.debug("Using cached authentication")
+        else:
             auth = self._sign_in(username, password)
-        elif not refreshed:
-            log.debug("Using cached authentication")
+            fresh = True
 
         log.debug("Retrieving user profiles")
 
@@ -841,16 +776,20 @@ class KayoSports(Plugin):
                     raise
 
                 if not refreshed:
-                    auth = self._renew_authentication(auth, force=True)
+                    candidate = self._renew_authentication(auth, force=True)
                 else:
                     self._clear_authentication()
-                    auth = None
+                    candidate = None
 
-                if auth is None:
+                if candidate is None:
                     auth = self._sign_in(username, password)
                     fresh = True
+                else:
+                    auth = candidate
             else:
                 break
+        else:
+            raise PluginError("Unable to retrieve user profiles")
 
         profile_id = self._select_profile(profiles)
 
@@ -881,114 +820,19 @@ class KayoSports(Plugin):
 
         return auth, profile_id
 
-    def _get_region(self) -> dict | None:
-        try:
-            return self.session.http.get(
-                self._CONFIG_URL,
-                params={
-                    "Platform": "web",
-                    "LandingPageKey": "generic",
-                    "Languages": "en-US,en",
-                    "Brand": self._BRAND,
-                },
-                allow_redirects=False,
-                schema=self._REGION_SCHEMA,
-            )
-        except PluginError as error:
-            log.debug(
-                "Unable to determine regional availability (HTTP status: %s)",
-                self._http_status(error),
-            )
-            return None
+    def _get_capabilities(self) -> str:
+        selected = self.get_option("capabilities") or self._DEFAULT_CAPABILITIES
+        if isinstance(selected, str):
+            selected = [selected]
 
-    def _resolve_asset_id(self, dazn_id: str) -> str:
-        if asset_id := self.match.group("asset_id"):
-            return asset_id
-
-        event_id = self.match.group("event_id")
-        log.debug("Resolving event: %s", event_id)
-
-        return self.session.http.get(
-            self._EVENT_URL,
-            params={
-                "id": event_id,
-                "country": "au",
-                "languageCode": "en",
-                "openBrowse": "false",
-                "brand": self._BRAND,
-            },
-            headers={
-                "X-DaznId": dazn_id,
-            },
-            schema=self._EVENT_SCHEMA,
-        )
-
-    @contextmanager
-    def _playback_streams(
-        self,
-        asset_id: str,
-        auth: dict,
-        profile_id: str,
-    ):
-        try:
-            data = self._get_playback(
-                asset_id,
-                profile_id,
-                auth,
-            )
-        except PluginError as error:
-            if self._http_status(error) != 401:
-                raise
-
-            renewed = self._renew_authentication(
-                auth,
-                force=True,
-                profile_id=profile_id,
+        capabilities = [capability.strip().lower() for capability in selected if capability.strip()]
+        unsupported = set(capabilities) - self._SUPPORTED_CAPABILITIES
+        if unsupported:
+            raise PluginError(
+                f"Unsupported Kayo playback capabilities: {', '.join(sorted(unsupported))}",
             )
 
-            if renewed is None:
-                raise PluginError(
-                    "Authentication expired. Reauthenticate with --kayosports-username and --kayosports-password."
-                ) from error
-
-            auth = renewed
-
-            data = self._get_playback(
-                asset_id,
-                profile_id,
-                auth,
-            )
-
-        lock = self._PLAYBACK_LOCK_SCHEMA.validate(data)
-
-        with self._maintain_playback_lock(
-            lock,
-            auth,
-            profile_id,
-        ) as failed:
-            if not data.get("PlaybackDetails"):
-                raise PluginError(
-                    self._get_api_error_message(data)
-                    or "Kayo Sports playback did not return any available sources",
-                )
-
-            playback = self._PLAYBACK_SCHEMA.validate(data)
-            self._set_metadata(playback["Asset"])
-
-            # Existing CDN selection and stream resolution.
-            details, protected = self._select_cdn(
-                playback["PlaybackDetails"],
-            )
-            streams = self._get_dash_streams(
-                details,
-                auth["claims"]["user"],
-                protected=protected,
-            )
-
-            if failed.is_set():
-                raise PluginError("Playback lock refresh failed")
-
-            yield streams, failed
+        return ",".join(dict.fromkeys(("mta", *capabilities)))
 
     def _get_playback(
         self,
@@ -1080,6 +924,108 @@ class KayoSports(Plugin):
             schema=self._PLAYBACK_LOCK_REFRESH_SCHEMA,
         )
 
+    def _release_playback_lock(
+        self,
+        lock_id: str,
+        headers: dict[str, str],
+    ) -> None:
+        log.debug("Releasing playback lock")
+
+        try:
+            self.session.http.delete(
+                self._LOCK_URL + lock_id,
+                headers=headers,
+                allow_redirects=False,
+            )
+        except PluginError as err:
+            if self._http_status(err) != 404:
+                log.warning(
+                    "Failed to release playback lock (HTTP status: %s)",
+                    self._http_status(err),
+                )
+
+    @staticmethod
+    def _uncap_manifest(url: str, max_height: int = 32767) -> str:
+        parsed = urlsplit(url)
+        query = [
+            (
+                key,
+                re.sub(r"(video_height:\d+)-\d+", rf"\g<1>-{max_height}", value) if key == "aws.manifestfilter" else value,
+            )
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        ]
+
+        return parsed._replace(query=urlencode(query)).geturl()
+
+    @staticmethod
+    def _without_query_param(url: str, name: str) -> str:
+        parsed = urlsplit(url)
+
+        query = "&".join(part for part in parsed.query.split("&") if unquote_plus(part.partition("=")[0]) != name)
+
+        return parsed._replace(query=query).geturl()
+
+    @classmethod
+    def _license_headers(cls, dazn_id: str) -> dict[str, str]:
+        return {
+            "User-Agent": cls._USER_AGENT,
+            "X-BRAND": cls._BRAND.upper(),
+            "X-DAZNID": dazn_id,
+        }
+
+    @classmethod
+    def _transform_license_request(
+        cls,
+        request: dict[str, Any],
+        context: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        headers = request.get("headers", {})
+
+        cdm = context.get("cdm", {})
+        client_info = cdm.get("client_info", {})
+
+        family = client_info.get("platform_name")
+        architecture = client_info.get("architecture_name")
+        platform = cls._LICENSE_UA_FAMILIES.get(family)
+
+        if platform is None:
+            return request
+
+        platform_token, hint_platform = platform
+
+        headers["User-Agent"] = cls._LICENSE_USER_AGENT.format(
+            platform=platform_token.format(
+                arch=cls._LICENSE_UA_ARCHS.get(architecture, "x86_64"),
+            ),
+        )
+        if hint_platform:
+            headers.update(cls._LICENSE_CLIENT_HINTS)
+            headers["sec-ch-ua-platform"] = hint_platform
+
+        return request
+
+    def _resolve_asset_id(self, dazn_id: str) -> str:
+        if asset_id := self.match.group("asset_id"):
+            return asset_id
+
+        event_id = self.match.group("event_id")
+        log.debug("Resolving event: %s", event_id)
+
+        return self.session.http.get(
+            self._EVENT_URL,
+            params={
+                "id": event_id,
+                "country": "au",
+                "languageCode": "en",
+                "openBrowse": "false",
+                "brand": self._BRAND,
+            },
+            headers={
+                "X-DaznId": dazn_id,
+            },
+            schema=self._EVENT_SCHEMA,
+        )
+
     @contextmanager
     def _maintain_playback_lock(
         self,
@@ -1116,9 +1062,12 @@ class KayoSports(Plugin):
                         self._auth_headers(auth),
                     )
 
-                except PluginError:
-                    log.warning("Playback lock refresh failed")
+                except Exception as error:
                     failed.set()
+                    log.warning(
+                        "Playback lock refresh failed (%s)",
+                        type(error).__name__,
+                    )
                     return
 
         try:
@@ -1147,29 +1096,9 @@ class KayoSports(Plugin):
                 self._auth_headers(auth),
             )
 
-    def _release_playback_lock(
-        self,
-        lock_id: str,
-        headers: dict[str, str],
-    ) -> None:
-        log.debug("Releasing playback lock")
-
-        try:
-            self.session.http.delete(
-                self._LOCK_URL + lock_id,
-                headers=headers,
-                allow_redirects=False,
-            )
-        except PluginError as err:
-            if self._http_status(err) != 404:
-                log.warning(
-                    "Failed to release playback lock (HTTP status: %s)",
-                    self._http_status(err),
-                )
-
     def _get_dash_streams(self, details: dict, dazn_id: str, *, protected: bool) -> dict:
         token = details.get("CdnToken") or {}
-        token_name = token.get("Name")
+        token_name: str | None = token.get("Name")
         params = {token_name: token["Value"]} if token_name else {}
         url = self._uncap_manifest(details["ManifestUrl"])
 
@@ -1214,22 +1143,88 @@ class KayoSports(Plugin):
 
         return streams
 
+    @contextmanager
+    def _playback_streams(
+        self,
+        asset_id: str,
+        auth: dict,
+        profile_id: str,
+    ):
+        try:
+            data = self._get_playback(
+                asset_id,
+                profile_id,
+                auth,
+            )
+        except PluginError as error:
+            if self._http_status(error) != 401:
+                raise
+
+            renewed = self._renew_authentication(
+                auth,
+                force=True,
+                profile_id=profile_id,
+            )
+
+            if renewed is None:
+                raise PluginError(
+                    "Authentication expired. Reauthenticate with --kayosports-username and --kayosports-password."
+                ) from error
+
+            auth = renewed
+
+            data = self._get_playback(
+                asset_id,
+                profile_id,
+                auth,
+            )
+
+        lock = self._PLAYBACK_LOCK_SCHEMA.validate(data)
+
+        with self._maintain_playback_lock(
+            lock,
+            auth,
+            profile_id,
+        ) as failed:
+            if not data.get("PlaybackDetails"):
+                raise PluginError(
+                    self._get_api_error_message(data) or "Kayo Sports playback did not return any available sources",
+                )
+
+            playback = self._PLAYBACK_SCHEMA.validate(data)
+            self._set_metadata(playback["Asset"])
+
+            # Existing CDN selection and stream resolution.
+            details, protected = self._select_cdn(
+                playback["PlaybackDetails"],
+            )
+            streams = self._get_dash_streams(
+                details,
+                auth["claims"]["user"],
+                protected=protected,
+            )
+
+            if failed.is_set():
+                raise PluginError("Playback lock refresh failed")
+
+            yield streams, failed
+
     def _get_streams(self):
         try:
             auth, profile_id = self._ensure_authenticated()
             dazn_id = auth["claims"]["user"]
 
-            self.id = self._resolve_asset_id(dazn_id)
+            self.id = asset_id = self._resolve_asset_id(dazn_id)
 
             with self._playback_streams(
-                self.id,
+                asset_id,
                 auth,
                 profile_id,
             ) as (streams, _):
                 return {
                     name: KayoSportsStream(
                         self,
-                        self.id,
+                        asset_id,
                         name,
                         dazn_id,
                         profile_id,

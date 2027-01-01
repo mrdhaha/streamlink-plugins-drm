@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import re
 import uuid
+from datetime import datetime, timezone
+from hashlib import sha256
+from time import time
 from typing import Any, ClassVar, cast
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
 
@@ -29,7 +33,7 @@ def _has_item(items, predicate) -> bool:
     "username",
     metavar="EMAIL",
     help="7plus account email address.",
-    requires=["password"],
+    sensitive=True,
 )
 @pluginargument(
     "password",
@@ -40,7 +44,7 @@ def _has_item(items, predicate) -> bool:
 @pluginargument(
     "postcode",
     metavar="POSTCODE",
-    help=("Choose which regional stream to receive using a postcode (e.g. 2000 for Sydney or 3000 for Melbourne)."),
+    help="Choose which regional stream to receive using a postcode (e.g. 2000 for Sydney or 3000 for Melbourne).",
 )
 @pluginargument(
     "widevine-device",
@@ -53,22 +57,22 @@ class SevenPlus(Plugin):
     _LOGIN_URL = f"https://login.{_BASE_DOMAIN}/accounts.login"
     _JWT_URL = f"https://login.{_BASE_DOMAIN}/accounts.getJWT"
     _TOKEN_URL = f"{_BASE_URL}/auth/token"
+    _REFRESH_URL = f"{_BASE_URL}/auth/refresh"
     _COMPONENT_URL = "https://component-cdn.swm.digital/content/{slug}"
     _HEADERS: ClassVar[dict[str, str]] = {
         "Origin": _BASE_URL,
         "Referer": f"{_BASE_URL}/",
     }
     _API_KEY = "3_kQ8RSBuBxTSP0b9TM3s3hH015iMCbIbj0NwqdUYzTTAWG1t2kjQgW4AE894-FRBk"
-    # _PLAYER_VERSIONS = (
-    #     "eyJzd21QbGF5ZXIiOiIxLjAuMCIsImJjIjoiNy4zNS4wIiwidmlkZW9qcyI6IjguMjMuMiIs"
-    #     + "InRodW1ibmFpbHMiOiIxLjAuMCIsImludGVncmFsIjoiMS4wLjAiLCJuaWVsc2VuIjoiMS4wLjAi"
-    #     + "LCJhZEhvbGlkYXkiOiIxLjAuMCIsInNub3dwbG93IjoiMS4wLjAiLCJzd20tbXV4IjoiMS4wLjAi"
-    #     + "LCJkcm0iOiIxLjAuMCIsInlvc3BhY2UiOiIxLjAuMCIsImFkYXB0ZXIiOiJCcmlnaHRjb3ZlUmVh"
-    #     + "Y3RBZGFwdGVyIn0="
-    # )
-
-    _NULLABLE_STR = validate.any(None, str)
-    _NULLABLE_STR_LIST = validate.any(None, [str])
+    _PLAYER_VERSIONS = (
+        "eyJzd21QbGF5ZXIiOiIxLjAuMCIsImJjIjoiNy4zNS4wIiwidmlkZW9qcyI6IjguMjMuMiIs"
+        + "InRodW1ibmFpbHMiOiIxLjAuMCIsImludGVncmFsIjoiMS4wLjAiLCJuaWVsc2VuIjoiMS4wLjAi"
+        + "LCJhZEhvbGlkYXkiOiIxLjAuMCIsInNub3dwbG93IjoiMS4wLjAiLCJzd20tbXV4IjoiMS4wLjAi"
+        + "LCJkcm0iOiIxLjAuMCIsInlvc3BhY2UiOiIxLjAuMCIsImFkYXB0ZXIiOiJCcmlnaHRjb3ZlUmVh"
+        + "Y3RBZGFwdGVyIn0="
+    )
+    _CACHE_EXPIRES_AT = datetime(9999, 12, 31, tzinfo=timezone.utc)
+    _REFRESH_MARGIN = 300
 
     _PAGE_SCHEMA = validate.Schema(
         validate.parse_html(),
@@ -111,6 +115,7 @@ class SevenPlus(Plugin):
     _AUTH_RESPONSE_FIELDS: ClassVar[dict] = {
         "errorCode": int,
         validate.optional("errorMessage"): str,
+        validate.optional("errorDetails"): str,
     }
 
     _BOOTSTRAP_SCHEMA = validate.Schema(
@@ -123,10 +128,9 @@ class SevenPlus(Plugin):
         {
             **_AUTH_RESPONSE_FIELDS,
             validate.optional("sessionInfo"): {
-                "login_token": str,
+                validate.optional("login_token"): str,
             },
             validate.optional("profile"): dict,
-            validate.optional("userInfo"): dict,
         },
     )
 
@@ -140,9 +144,21 @@ class SevenPlus(Plugin):
 
     _TOKEN_SCHEMA = validate.Schema(
         validate.parse_json(),
-        validate.get("token"),
-        str,
-        lambda token: bool(token.strip()),
+        {
+            "token": str,
+            "refreshToken": str,
+            "exp": int,
+        },
+    )
+
+    _CACHED_AUTH_SCHEMA = validate.Schema(
+        {
+            "account": str,
+            "token": str,
+            "refreshToken": str,
+            "exp": int,
+            "postcode": str,
+        },
     )
 
     _FIRST_VIDEO_URL_SCHEMA = validate.all(
@@ -213,11 +229,11 @@ class SevenPlus(Plugin):
         validate.get("items"),
         [
             {
-                validate.optional("title"): _NULLABLE_STR,
+                validate.optional("title"): str,
                 validate.optional("analytics"): validate.any(
                     None,
                     {
-                        validate.optional("channelName"): _NULLABLE_STR,
+                        validate.optional("channelName"): str,
                     },
                 ),
             },
@@ -234,28 +250,22 @@ class SevenPlus(Plugin):
     )
 
     _VOD_COMPONENT_SCHEMA: ClassVar[dict] = {
-        validate.optional("title"): _NULLABLE_STR,
+        validate.optional("title"): str,
         "items": [
             {
-                validate.optional("title"): _NULLABLE_STR,
-                validate.optional("subtitle"): _NULLABLE_STR,
-                validate.optional("episodePlayerId"): _NULLABLE_STR,
-                validate.optional("videoMetadata"): validate.any(
-                    None,
-                    {
-                        validate.optional("videoBref"): _NULLABLE_STR,
-                        validate.optional("showTitle"): _NULLABLE_STR,
-                        validate.optional("videoTitle"): _NULLABLE_STR,
-                        validate.optional("genres"): _NULLABLE_STR_LIST,
-                    },
-                ),
-                validate.optional("analytics"): validate.any(
-                    None,
-                    {
-                        validate.optional("seriesTitle"): _NULLABLE_STR,
-                    },
-                ),
-                validate.optional("genre"): _NULLABLE_STR_LIST,
+                validate.optional("title"): str,
+                validate.optional("subtitle"): str,
+                validate.optional("episodePlayerId"): str,
+                validate.optional("videoMetadata"): {
+                    validate.optional("videoBref"): str,
+                    validate.optional("showTitle"): str,
+                    validate.optional("videoTitle"): str,
+                    validate.optional("genres"): [str],
+                },
+                validate.optional("analytics"): {
+                    validate.optional("seriesTitle"): str,
+                },
+                validate.optional("genre"): [str],
             },
         ],
     }
@@ -283,19 +293,107 @@ class SevenPlus(Plugin):
         validate.get("media"),
     )
 
-    @staticmethod
-    def _check_auth_response(response, operation: str) -> None:
-        if response["errorCode"] != 0:
-            raise PluginError(
-                f"7plus {operation} failed: {response.get('errorMessage', 'unknown error')}",
+    _PLAYBACK_ERROR_SCHEMA = validate.Schema(
+        validate.parse_json(),
+        validate.any(
+            {
+                "error": str,
+                validate.optional("description"): str,
+            },
+            validate.all(
+                [
+                    {
+                        "error_code": validate.any(str, int),
+                    },
+                ],
+                validate.get(0),
+                validate.union({
+                    "error": validate.all(
+                        validate.get("error_code"),
+                        validate.transform(str),
+                    ),
+                }),
+            ),
+        ),
+    )
+
+    def _get_device_id(self) -> str:
+        device_id = self.cache.get("device_id")
+
+        if not isinstance(device_id, str) or not device_id:
+            device_id = str(uuid.uuid4())
+            self.cache.set(
+                "device_id",
+                device_id,
+                expires_at=self._CACHE_EXPIRES_AT,
             )
 
-    def _get_bearer_token(self, page_url: str) -> tuple[str, str]:
-        username = self.get_option("username")
-        password = self.get_option("password")
+        return device_id
 
+    @staticmethod
+    def _account_key(username: str) -> str:
+        return sha256(username.strip().casefold().encode()).hexdigest()
+
+    def _clear_authentication(self) -> None:
+        self.cache.set("auth", None, expires=0)
+
+    def _load_authentication(self, username: str) -> dict | None:
+        cached = self.cache.get("auth")
+
+        if cached is None:
+            return None
+
+        try:
+            auth = self._CACHED_AUTH_SCHEMA.validate(cached)
+        except PluginError:
+            self._clear_authentication()
+            return None
+
+        if username and auth["account"] != self._account_key(username):
+            return None
+
+        return auth
+
+    def _save_authentication(
+        self,
+        response: dict,
+        account: str,
+        postcode: str,
+    ) -> dict:
+        if response["exp"] <= time():
+            raise PluginError("7plus returned an expired access token")
+
+        auth = {
+            **response,
+            "account": account,
+            "postcode": postcode,
+        }
+
+        self.cache.set(
+            "auth",
+            auth,
+            expires_at=self._CACHE_EXPIRES_AT,
+        )
+
+        return auth
+
+    @staticmethod
+    def _check_auth_response(response: dict, operation: str) -> None:
+        if code := response["errorCode"]:
+            message = response.get("errorDetails") or response.get("errorMessage") or "unknown error"
+
+            raise PluginError(f"{operation} failed ({code}): {message}")
+
+    def _sign_in(
+        self,
+        page_url: str,
+        username: str,
+        password: str | None,
+    ) -> dict:
         if not username or not password:
-            raise PluginError("7plus requires an account. Set --7plus-username and --7plus-password.")
+            raise PluginError(
+                "No usable session. Supply --7plus-username and --7plus-password.",
+            )
 
         log.debug("Requesting 7plus account authentication")
         bootstrap = self.session.http.get(
@@ -303,9 +401,6 @@ class SevenPlus(Plugin):
             params={
                 "apiKey": self._API_KEY,
                 "pageURL": page_url,
-                # "sdk": "js_latest",
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._BOOTSTRAP_SCHEMA,
@@ -318,17 +413,9 @@ class SevenPlus(Plugin):
             data={
                 "loginID": username,
                 "password": password,
-                # "sessionExpiration": "7776000",
                 "targetEnv": "jssdk",
-                # "include": "profile,data",
-                # "includeUserInfo": "true",
-                # "lang": "en",
                 "APIKey": self._API_KEY,
-                # "sdk": "js_latest",
-                # "authMode": "cookie",
                 "pageURL": page_url,
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._LOGIN_SCHEMA,
@@ -338,24 +425,20 @@ class SevenPlus(Plugin):
 
         login_token = login.get("sessionInfo", {}).get("login_token")
         if not login_token:
-            raise PluginError("7plus login did not return a session token")
+            raise PluginError("Login did not return a session token")
 
-        postcode = login.get("profile", {}).get("zip")
+        postcode = (login.get("profile") or {}).get("zip")
         if not isinstance(postcode, (str, int)) or not str(postcode).strip():
-            raise PluginError("7plus login did not return a profile postcode")
+            raise PluginError("Login did not return a profile postcode")
 
-        log.debug("7plus account authentication successful")
-        log.debug("Requesting 7plus playback token")
+        log.debug("Account authentication successful")
+        log.debug("Requesting playback token")
         jwt = self.session.http.post(
             self._JWT_URL,
             data={
                 "APIKey": self._API_KEY,
-                # "sdk": "js_latest",
                 "login_token": login_token,
-                # "authMode": "cookie",
                 "pageURL": page_url,
-                # "sdkBuild": "2491",
-                # "format": "json",
             },
             headers=self._HEADERS,
             schema=self._JWT_SCHEMA,
@@ -365,9 +448,9 @@ class SevenPlus(Plugin):
 
         id_token = jwt.get("id_token")
         if not id_token:
-            raise PluginError("7plus JWT request did not return an ID token")
+            raise PluginError("JWT request did not return an ID token")
 
-        token = self.session.http.post(
+        response = self.session.http.post(
             self._TOKEN_URL,
             json={
                 "idToken": id_token,
@@ -377,14 +460,70 @@ class SevenPlus(Plugin):
             headers=self._HEADERS,
             schema=self._TOKEN_SCHEMA,
         )
-        log.debug("Resolved 7plus playback token")
-        return token, str(postcode)
+
+        log.debug("Resolved playback token")
+
+        return self._save_authentication(
+            response,
+            self._account_key(username),
+            str(postcode),
+        )
 
     @staticmethod
-    def _prepare_playback_url(video_url: str, postcode: str, *, is_live: bool = False) -> str:
+    def _http_status(error: PluginError) -> int | None:
+        response = getattr(getattr(error, "err", None), "response", None)
+        return response.status_code if response is not None else None
+
+    def _refresh_authentication(self, auth: dict) -> dict | None:
+        log.debug("Refreshing authentication")
+
+        try:
+            response = self.session.http.post(
+                self._REFRESH_URL,
+                json={
+                    "refreshToken": auth["refreshToken"],
+                    "platformId": "web",
+                    "regSource": "7plus",
+                },
+                headers=self._HEADERS,
+                allow_redirects=False,
+                schema=self._TOKEN_SCHEMA,
+            )
+        except PluginError as error:
+            if self._http_status(error) != 401:
+                raise
+
+            self._clear_authentication()
+            log.debug("7plus session could not be refreshed")
+            return None
+
+        return self._save_authentication(
+            response,
+            auth["account"],
+            auth["postcode"],
+        )
+
+    def _ensure_authenticated(self, page_url: str) -> tuple[str, str]:
+        username = (self.get_option("username") or "").strip()
+        password = self.get_option("password")
+
+        auth = self._load_authentication(username)
+
+        if auth is not None:
+            if auth["exp"] - time() <= self._REFRESH_MARGIN:
+                auth = self._refresh_authentication(auth)
+            else:
+                log.debug("Using cached authentication")
+
+        if auth is None:
+            auth = self._sign_in(page_url, username, password)
+
+        return auth["token"], auth["postcode"]
+
+    def _prepare_playback_url(self, video_url: str, postcode: str, *, is_live: bool = False) -> str:
         parsed_url = urlparse(video_url)
         query = parse_qsl(parsed_url.query, keep_blank_values=True)
-        device_id = str(uuid.uuid4())
+        device_id = self._get_device_id()
         replacements = {
             "ppId": "",
             "deviceId": device_id,
@@ -392,25 +531,35 @@ class SevenPlus(Plugin):
             "advertid": "null",
             "deliveryId": "csai",
         }
-        query = [(key, replacements.get(key, value.strip("{}[]"))) for key, value in query]
+        query = [(key, replacements.get(key, value)) for key, value in query]
         keys = {key for key, _ in query}
         if "tvid" not in keys:
             query.append(("tvid", "null"))
         if "ozid" not in keys:
             query.append(("ozid", str(uuid.uuid4())))
-        if is_live:
+
+        query.extend(
+            (key, value)
+            for key, value in {
+                "deviceSubType": "desktop",
+            }.items()
+            if key not in keys
+        )
+        # if is_live:
+        if not is_live:
             query.extend(
                 (key, value)
                 for key, value in {
-                    "cp.encryptionType": "cbcs",
+                    # "cp.encryptionType": "cbcs",
+                    "cp.encryptionType": "cenc",
                     "cp.drmSystems": "widevine",
                     "cp.containerFormat": "cmaf",
                     "cp.supportedCodecs": "avc",
-                    "deviceSubType": "desktop",
                     "cp.drmAuth": "true",
                 }.items()
                 if key not in keys
             )
+
         return parsed_url._replace(query=urlencode(query)).geturl()
 
     def _set_metadata(
@@ -444,7 +593,7 @@ class SevenPlus(Plugin):
             {},
         )
         video_metadata = metadata_item.get("videoMetadata") or {}
-        self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId")
+        self.id = video_metadata.get("videoBref") or metadata_item.get("episodePlayerId") or episode_id
         self.title = (
             video_metadata.get("videoTitle")
             or metadata_item.get("title")
@@ -467,6 +616,73 @@ class SevenPlus(Plugin):
         if genres:
             self.category = genres[0]
 
+    def _get_playback(self, playback_url: str, token: str, *, is_live: bool = False) -> dict:
+        drm_systems = [
+            {
+                "system": "widevine",
+            }
+        ]
+
+        capabilities: dict[str, object]
+        if is_live:
+            drm_systems.append({
+                "system": "playready",
+                "maxSL": "SL3000",
+            })
+            capabilities = {
+                "drmSystems": drm_systems,
+            }
+        else:
+            capabilities = {
+                "encryptionType": "cenc",
+                "drmSystems": drm_systems,
+                "containerFormat": ["cmaf"],
+                "codecs": ["avc"],
+                "drmAuth": True,
+            }
+
+        response = self.session.http.get(
+            playback_url,
+            headers={
+                **self._HEADERS,
+                "Authorization": f"Bearer {token}",
+                "X-Client-Capabilities": json.dumps(capabilities),
+                "X-Player-Versions": self._PLAYER_VERSIONS,
+            },
+            raise_for_status=False,
+        )
+
+        if response.ok:
+            try:
+                return self._PLAYBACK_SCHEMA.validate(response.text)
+            except PluginError as error:
+                playback_error = error
+        else:
+            playback_error = PluginError(
+                f"Playback request failed (HTTP {response.status_code})",
+            )
+
+        try:
+            details = self._PLAYBACK_ERROR_SCHEMA.validate(response.text)
+        except PluginError:
+            if response.status_code == 403:
+                raise PluginError("7plus denied playback access (HTTP 403)") from None
+            raise playback_error from None
+
+        code = details["error"]
+        message = {
+            "location_verification_required": "Verify your device location through 7plus.",
+            "video_not_in_market": "This video is unavailable in your verified market.",
+        }.get(code)
+
+        description = details.get("description")
+        if message and description:
+            message = f"{message} ({description})"
+
+        raise PluginError(
+            f"Playback error ({code}): {message or description or 'Request rejected'}",
+        )
+
     def _get_playback_streams(self, playback, *, is_live: bool):
         sources = playback["sources"]
 
@@ -478,21 +694,20 @@ class SevenPlus(Plugin):
                 if widevine_key_system := key_systems.get("com.widevine.alpha"):
                     break
             else:
-                raise PluginError("7plus DRM playback response did not include a supported Widevine source")
+                raise PluginError("DRM playback response did not include a supported Widevine source")
 
-            log.debug("Resolved 7plus Widevine source")
+            log.debug("Resolved Widevine source")
             license_url = widevine_key_system["license_url"]
             stream_url = f"widevine://{source['src']}"
 
             license_headers = {
                 **self._HEADERS,
-                # "Content-Type": "application/octet-stream",
             }
             if is_live:
                 authorization = key_systems.get("authorization")
                 license_token = authorization.get("token") if authorization else None
                 if not license_token:
-                    raise PluginError("7plus live playback response did not include a Widevine authorisation token")
+                    raise PluginError("Live playback response did not include a Widevine authorisation token")
                 license_headers["Authorization"] = f"Bearer {license_token}"
 
             license_options = {
@@ -507,16 +722,16 @@ class SevenPlus(Plugin):
             stream_options = Options(license_options)
         else:
             if not sources:
-                raise PluginError("7plus playback response did not include a supported source")
+                raise PluginError("Playback response did not include a supported source")
             stream_url = sources[0]["src"]
-            log.debug("Resolved 7plus playback source")
+            log.debug("Resolved playback source")
 
         yield from self.session.streams(stream_url, options=stream_options).items()
 
     def _get_streams(self):
         parsed_url = urlparse(self.url)
 
-        log.debug("Loading 7plus page metadata")
+        log.debug("Loading page metadata")
         page = self.session.http.get(
             self.url,
             schema=self._PAGE_SCHEMA,
@@ -536,7 +751,7 @@ class SevenPlus(Plugin):
             market_params = {"postcode": market_postcode}
             market_acceptable_status = (200, 404, 422)
 
-        log.debug("Resolving 7plus market from %s", market_source)
+        log.debug("Resolving market from %s", market_source)
         market_response = self.session.http.get(
             market_url,
             params=market_params,
@@ -545,33 +760,30 @@ class SevenPlus(Plugin):
         )
         if "_id" not in market_response:
             message = market_response.get("message", "no matching market")
-            raise PluginError(f"7plus market lookup failed for {market_source}: {message}")
+            raise PluginError(f"Market lookup failed for {market_source}: {message}")
         market_id = str(market_response["_id"])
-        log.debug("Resolved 7plus market ID: %s", market_id)
+        log.debug("Resolved market ID: %s", market_id)
 
         open_graph_url = urlparse(cast("str", page["open_graph_url"]))
         component_path = open_graph_url.path.strip("/")
         if not component_path:
-            raise PluginError("7plus episode URL is missing a page slug")
+            raise PluginError("Episode URL is missing a page slug")
 
-        is_live = component_path == "/live-tv"
+        is_live = component_path == "live-tv"
         channel_id = None
         if is_live:
             channel_id = parse_qs(open_graph_url.query).get("channel-id", [None])[0]
             if not channel_id:
-                raise PluginError("7plus live page is missing the channel-id in its Open Graph URL")
-            log.debug("Resolved 7plus live channel: %s", channel_id)
+                raise PluginError("Live page is missing the channel-id in its Open Graph URL")
+            log.debug("Resolved live channel: %s", channel_id)
 
         page_url = parsed_url._replace(query="", fragment="").geturl()
-        token, account_postcode = self._get_bearer_token(page_url)
+        token, account_postcode = self._ensure_authenticated(page_url)
 
         component_params = dict(parse_qsl(open_graph_url.query, keep_blank_values=True))
         component_params.update({
-            # "platform-id": "Web",
             "market-id": market_id,
             "platform-version": platform_version,
-            # "api-version": "4.11",
-            # "signedup": "true",
         })
         if channel_id is not None:
             component_params["channel-id"] = channel_id
@@ -613,15 +825,7 @@ class SevenPlus(Plugin):
             is_live=is_live,
         )
 
-        playback = self.session.http.get(
-            playback_url,
-            headers={
-                **self._HEADERS,
-                "Authorization": f"Bearer {token}",
-                # "X-Player-Versions": self._PLAYER_VERSIONS,
-            },
-            schema=self._PLAYBACK_SCHEMA,
-        )
+        playback = self._get_playback(playback_url, token, is_live=is_live)
         yield from self._get_playback_streams(playback, is_live=is_live)
 
 
